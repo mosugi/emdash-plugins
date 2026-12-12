@@ -47,6 +47,12 @@ Downloads are limited to 8 MiB and PNG, JPEG, WebP, GIF and AVIF. In-place
 replacement supports PNG, JPEG and WebP, and requires the same type as the
 current file.
 
+## Using it with Claude and Canva
+
+The Claude skill [`canva-image-to-emdash`](../../claude-plugins/canva-image-to-emdash)
+drives this plugin together with Claude's Canva connector: it generates or
+autofills the image in Canva, exports it and calls the tools above.
+
 ## Requirements
 
 - `emdash` ^1.3.0, `astro` >= 6
