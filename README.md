@@ -7,6 +7,17 @@
 | [`@mosugi/emdash-plugin-external-media`](./packages/external-media) | Import images from allowed URLs (e.g. Canva exports) into the media library, or replace them in place, as MCP tools. |
 | [`@mosugi/emdash-plugin-og-image`](./packages/og-image) | Default Open Graph image (title and site name) for entries without one, rendered on Workers. |
 
+## Plugin tooling from EmDash
+
+EmDash publishes packages under the `@emdash-cms` scope for writing your own plugins:
+
+| Package | Use |
+| --- | --- |
+| [`@emdash-cms/plugin-cli`](https://www.npmjs.com/package/@emdash-cms/plugin-cli) | Scaffold, build, and publish a plugin. |
+| [`@emdash-cms/plugin-test`](https://www.npmjs.com/package/@emdash-cms/plugin-test) | Test environment (a workerd-backed Vitest host for sandboxed plugins). |
+| [`@emdash-cms/plugin-types`](https://www.npmjs.com/package/@emdash-cms/plugin-types) | Type definitions for the plugin manifest contract. |
+| `@emdash-cms/registry-*` | Plugin registry client and verification building blocks (e.g. `registry-client`, `registry-verification`). |
+
 ## Development
 
 ```sh
