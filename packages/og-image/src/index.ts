@@ -9,15 +9,31 @@
  * - `image` route (public GET, raw PNG): renders a 1200x630 card with the
  *   entry's title and the site name. Only published entries are rendered,
  *   and the text comes from the database, never from the query string.
+ * - `preview` route (admin GET, raw PNG): the same card for any title or
+ *   entry, drafts included, for checking a design before it goes live.
+ *
+ * The look follows the site's design through options: layout (`card` or
+ * `frame`), colours (or `themeFromCss()` to read them from the site's CSS
+ * custom properties), corner radii, fonts, weights, tracking, phrase-based
+ * line breaking for Japanese and an optional date.
  *
  * Fonts come from Google Fonts, subset to the characters on the card, so
  * Japanese titles stay small to fetch. Rendered images are kept in the
- * Workers Cache API, keyed by the URL, which carries a hash of the title.
+ * Workers Cache API, keyed by what they are drawn from.
  */
 import { definePlugin } from "emdash";
 import type { PageMetadataContribution, PluginContext, PluginDescriptor, PublicPageContext, RouteContext } from "emdash";
 import { pluginResponse } from "emdash/plugin";
 import pkg from "../package.json" with { type: "json" };
+import { buildCard, cardConfig, HEIGHT, monogramOf, WIDTH } from "./card.ts";
+import type { CardConfig, CardContent, CardNode, FontWeight, OgImageLayout, OgImageShape, OgImageTheme, OgImageTypography } from "./card.ts";
+import { glyphs } from "./text.ts";
+
+export { buildCard, cardConfig, DEFAULT_THEME, titleSize } from "./card.ts";
+export type { CardConfig, CardContent, CardNode, FontWeight, OgImageLayout, OgImageShape, OgImageTheme, OgImageTypography } from "./card.ts";
+export { customProperties, DEFAULT_THEME_TOKENS, resolveValue, themeFromCss } from "./css.ts";
+export type { ThemeFromCssOptions, ThemeTokenMap } from "./css.ts";
+export { glyphs, phrases, withPhraseBreaks } from "./text.ts";
 
 const PLUGIN_ID = "og-image";
 const PLUGIN_VERSION: string = pkg.version;
@@ -25,26 +41,16 @@ const PLUGIN_VERSION: string = pkg.version;
 const ENTRYPOINT: string = pkg.name;
 
 const ROUTE = "image";
-const WIDTH = 1200;
-const HEIGHT = 630;
+const PREVIEW_ROUTE = "preview";
 const FONT_HOSTS = ["fonts.googleapis.com", "fonts.gstatic.com"];
 const CACHE_CONTROL = "public, max-age=86400, stale-while-revalidate=604800";
+const PREVIEW_TITLE = "Open Graph image preview: how a long entry title wraps onto a second line";
 
-export interface OgImageTheme {
-	/** Canvas around the card. */
-	background?: string;
-	/** Card fill. */
-	surface?: string;
-	/** Card outline. */
-	border?: string;
-	/** Title and site name. */
-	text?: string;
-	/** Host name and secondary text. */
-	muted?: string;
-	/** Monogram fill. */
-	brand?: string;
-	/** Monogram letter. */
-	onBrand?: string;
+export interface OgImageDateOptions {
+	/** BCP 47 locale. Default: `typography.locale`, else the runtime's. */
+	locale?: string;
+	/** `Intl.DateTimeFormat` options. Default `{ year: "numeric", month: "long", day: "numeric" }`. */
+	format?: Intl.DateTimeFormatOptions;
 }
 
 export interface OgImageOptions {
@@ -58,18 +64,17 @@ export interface OgImageOptions {
 	fontFamily?: string;
 	/** Google Fonts family for the host name. Default `"JetBrains Mono"`. */
 	monoFontFamily?: string;
+	/** `card` (rounded card on a canvas, default) or `frame` (hairline rails and a ruled band). */
+	layout?: OgImageLayout;
+	/** Colours. `themeFromCss()` builds this from the site's CSS custom properties. */
 	theme?: OgImageTheme;
+	/** Corner radii, shadow and inset. */
+	shape?: OgImageShape;
+	/** Weights, leading, tracking, title size and line breaking. */
+	typography?: OgImageTypography;
+	/** Show the publish date above the title. Default false. */
+	date?: boolean | OgImageDateOptions;
 }
-
-const DEFAULT_THEME: Required<OgImageTheme> = {
-	background: "#f4f4f2",
-	surface: "#ffffff",
-	border: "#e2e2de",
-	text: "#18181b",
-	muted: "#71717a",
-	brand: "#18181b",
-	onBrand: "#ffffff",
-};
 
 /** Descriptor for `emdash({ plugins: [ogImagePlugin()] })` in astro.config.mjs. */
 export function ogImagePlugin(options: OgImageOptions = {}): PluginDescriptor<OgImageOptions> {
@@ -82,112 +87,14 @@ export function ogImagePlugin(options: OgImageOptions = {}): PluginDescriptor<Og
 	};
 }
 
-// ── Card ────────────────────────────────────────────────────────────
-
-/** Satori element: the plain-object form of a React element. */
-export interface CardNode {
-	type: string;
-	props: { style?: Record<string, unknown>; children?: CardNode | string | Array<CardNode | string> };
-}
-
-function h(type: string, style: Record<string, unknown>, children?: CardNode["props"]["children"]): CardNode {
-	return { type, props: { style, children } };
-}
-
-/** Title size steps down as the title grows, so long titles still fit three lines. */
-export function titleSize(title: string): number {
-	const length = [...title].length;
-	if (length <= 18) return 76;
-	if (length <= 32) return 64;
-	if (length <= 48) return 56;
-	return 48;
-}
-
-export interface CardContent {
-	title: string;
-	siteName: string;
-	host: string;
-}
-
-export function buildCard({ title, siteName, host }: CardContent, theme: Required<OgImageTheme>): CardNode {
-	const monogram = [...siteName.trim()][0]?.toUpperCase() ?? "";
-	return h(
-		"div",
-		{
-			display: "flex",
-			width: "100%",
-			height: "100%",
-			padding: 40,
-			backgroundColor: theme.background,
-			fontFamily: "body",
-		},
-		h(
-			"div",
-			{
-				display: "flex",
-				flexDirection: "column",
-				justifyContent: "space-between",
-				flexGrow: 1,
-				padding: "64px 72px 56px",
-				backgroundColor: theme.surface,
-				border: `1px solid ${theme.border}`,
-				borderRadius: 28,
-				boxShadow: "0 1px 2px rgba(0,0,0,0.04), 0 8px 24px rgba(0,0,0,0.04)",
-			},
-			[
-				h(
-					"div",
-					{
-						display: "block",
-						color: theme.text,
-						fontSize: titleSize(title),
-						fontWeight: 700,
-						lineHeight: 1.35,
-						letterSpacing: "-0.01em",
-						lineClamp: 3,
-					},
-					title,
-				),
-				h("div", { display: "flex", alignItems: "center", justifyContent: "space-between" }, [
-					// No site name: leave the left side empty rather than draw a blank monogram.
-					h("div", { display: "flex", alignItems: "center" }, monogram ? [
-						h(
-							"div",
-							{
-								display: "flex",
-								alignItems: "center",
-								justifyContent: "center",
-								width: 56,
-								height: 56,
-								marginRight: 20,
-								borderRadius: 14,
-								backgroundColor: theme.brand,
-								color: theme.onBrand,
-								fontSize: 30,
-								fontWeight: 700,
-							},
-							monogram,
-						),
-						h("div", { display: "flex", color: theme.text, fontSize: 32, fontWeight: 700 }, siteName),
-					] : []),
-					h(
-						"div",
-						{ display: "flex", color: theme.muted, fontSize: 24, fontFamily: "mono", letterSpacing: "0.04em" },
-						host,
-					),
-				]),
-			],
-		),
-	);
-}
-
 // ── Fonts ───────────────────────────────────────────────────────────
 
 type HttpFetch = (url: string, init?: RequestInit) => Promise<Response>;
 
-/** Characters a font has to cover: deduplicated, so the subset URL stays short. */
-export function glyphs(...texts: string[]): string {
-	return [...new Set([...texts.join("")])].filter((c) => c.trim() !== "").join("");
+interface LoadedFont {
+	name: "body" | "mono";
+	data: ArrayBuffer;
+	weight: FontWeight;
 }
 
 /**
@@ -203,6 +110,27 @@ async function loadGoogleFont(fetcher: HttpFetch, family: string, weight: number
 	const font = await fetcher(match[1]);
 	if (!font.ok) throw new Error(`Google Fonts file ${font.status} for ${family} ${weight}`);
 	return font.arrayBuffer();
+}
+
+/** Text each body weight has to cover: the title in one weight, the site name, monogram and date in another. */
+export function fontRequests(content: CardContent, config: CardConfig): Map<FontWeight, string> {
+	const byWeight = new Map<FontWeight, string[]>();
+	const add = (weight: FontWeight, ...texts: string[]) => byWeight.set(weight, [...(byWeight.get(weight) ?? []), ...texts]);
+	add(config.typography.titleWeight, content.title);
+	add(config.typography.nameWeight, content.siteName, monogramOf(content.siteName), content.date ?? "");
+	return new Map([...byWeight].map(([weight, texts]) => [weight, glyphs(...texts)] as const).filter(([, text]) => text));
+}
+
+async function loadFonts(fetcher: HttpFetch, content: CardContent, config: CardConfig, families: { body: string; mono: string }): Promise<LoadedFont[]> {
+	const body = [...fontRequests(content, config)].map(async ([weight, text]) => ({
+		name: "body" as const,
+		data: await loadGoogleFont(fetcher, families.body, weight, text),
+		weight,
+	}));
+	const mono = content.host
+		? [loadGoogleFont(fetcher, families.mono, 500, glyphs(content.host)).then((data) => ({ name: "mono" as const, data, weight: 500 as const }))]
+		: [];
+	return Promise.all([...body, ...mono]);
 }
 
 // ── Helpers ─────────────────────────────────────────────────────────
@@ -225,6 +153,19 @@ function hostOf(url: string): string {
 	}
 }
 
+/** The publish date as shown on the card, or "" when off or unknown. */
+export function formatCardDate(value: string | Date | null | undefined, option: OgImageOptions["date"], fallbackLocale?: string): string {
+	if (!option || !value) return "";
+	const date = value instanceof Date ? value : new Date(value);
+	if (Number.isNaN(date.getTime())) return "";
+	const { locale, format } = option === true ? {} : option;
+	try {
+		return new Intl.DateTimeFormat(locale ?? fallbackLocale, format ?? { year: "numeric", month: "long", day: "numeric" }).format(date);
+	} catch {
+		return date.toISOString().slice(0, 10);
+	}
+}
+
 /**
  * Site-relative path of the generated image for an entry, for templates that
  * show it in place of a missing featured image. `id` is the database id (ULID),
@@ -233,6 +174,13 @@ function hostOf(url: string): string {
 export function ogImagePath(collection: string, id: string, title: string): string {
 	const params = new URLSearchParams({ collection, id, v: hash(`${title}\n${PLUGIN_VERSION}`) });
 	return `/_emdash/api/plugins/${PLUGIN_ID}/${ROUTE}?${params}`;
+}
+
+/** Admin-only preview of the card for a title, or for an entry (drafts included). */
+export function ogImagePreviewPath(query: { title?: string; collection?: string; id?: string } = {}): string {
+	const params = new URLSearchParams(Object.entries(query).filter((e): e is [string, string] => typeof e[1] === "string" && e[1] !== ""));
+	const search = params.toString();
+	return `/_emdash/api/plugins/${PLUGIN_ID}/${PREVIEW_ROUTE}${search ? `?${search}` : ""}`;
 }
 
 /** The contributions for a page, or null when the page has its own image or is out of scope. */
@@ -281,7 +229,7 @@ function edgeCache(): EdgeCache | null {
 	return store?.default ?? null;
 }
 
-async function renderPng(card: CardNode, fonts: Array<{ name: string; data: ArrayBuffer; weight: 400 | 500 | 700 }>): Promise<Uint8Array<ArrayBuffer>> {
+async function renderPng(card: CardNode, fonts: LoadedFont[]): Promise<Uint8Array<ArrayBuffer>> {
 	// Loaded on first request only: the module instantiates Satori and resvg (WebAssembly).
 	const og = await import("@cf-wasm/og");
 	const result = og.render(card as never, {
@@ -295,14 +243,46 @@ async function renderPng(card: CardNode, fonts: Array<{ name: string; data: Arra
 
 // ── Plugin ──────────────────────────────────────────────────────────
 
+interface EntryLike {
+	slug?: string | null;
+	status?: string;
+	publishedAt?: string | null;
+	data: Record<string, unknown>;
+	seo?: { title?: string | null } | null;
+}
+
 export function createPlugin(options: OgImageOptions = {}) {
 	const collections = options.collections?.length ? options.collections : ["posts"];
 	const titleField = options.titleField ?? "title";
-	const fontFamily = options.fontFamily ?? "Noto Sans JP";
-	const monoFontFamily = options.monoFontFamily ?? "JetBrains Mono";
-	const theme = { ...DEFAULT_THEME, ...options.theme };
+	const families = { body: options.fontFamily ?? "Noto Sans JP", mono: options.monoFontFamily ?? "JetBrains Mono" };
+	const config = cardConfig(options);
 
 	const siteNameOf = (ctx: PluginContext) => options.siteName ?? ctx.site.name ?? "";
+	const hostFor = (ctx: RouteContext) => hostOf(ctx.site.url) || hostOf(ctx.request.url);
+	const titleOf = (entry: EntryLike) => {
+		const fieldTitle = entry.data[titleField];
+		return (entry.seo?.title || (typeof fieldTitle === "string" ? fieldTitle : "") || entry.slug || "").trim();
+	};
+	const contentFor = (ctx: RouteContext, title: string, publishedAt: string | Date | null | undefined): CardContent => ({
+		title,
+		siteName: siteNameOf(ctx),
+		host: hostFor(ctx),
+		date: formatCardDate(publishedAt, options.date, config.typography.locale),
+	});
+
+	/** The PNG, or an error response when the fonts cannot be fetched. */
+	async function render(ctx: RouteContext, content: CardContent): Promise<Uint8Array<ArrayBuffer> | ReturnType<typeof textResponse>> {
+		if (!ctx.http) return textResponse(500, "Network access is not available");
+		const fetcher: HttpFetch = (url, init) => ctx.http!.fetch(url, init);
+		let fonts: LoadedFont[];
+		try {
+			fonts = await loadFonts(fetcher, content, config, families);
+		} catch (error) {
+			ctx.log.warn("Font load failed", { error: error instanceof Error ? error.message : String(error) });
+			return textResponse(503, "Font unavailable");
+		}
+		return renderPng(buildCard(content, config), fonts);
+	}
 
 	return definePlugin({
 		id: PLUGIN_ID,
@@ -325,44 +305,48 @@ export function createPlugin(options: OgImageOptions = {}) {
 					const id = typeof query.id === "string" ? query.id : "";
 					if (!collections.includes(collection) || !id || id.length > 100) return textResponse(404, "Not found");
 
-					const entry = await ctx.content?.get(collection, id);
+					const entry = (await ctx.content?.get(collection, id)) as EntryLike | null | undefined;
 					// Drafts and scheduled entries stay private: their titles are not public yet.
 					if (!entry || entry.status !== "published") return textResponse(404, "Not found");
 
-					const fieldTitle = entry.data[titleField];
-					const title = (entry.seo?.title || (typeof fieldTitle === "string" ? fieldTitle : "") || entry.slug || "").trim();
-					const siteName = siteNameOf(ctx);
-					const host = hostOf(ctx.site.url) || hostOf(ctx.request.url);
+					const content = contentFor(ctx, titleOf(entry), entry.publishedAt);
 
 					// Key the cache on what the image is drawn from, not on the request URL:
 					// `v` and any other query parameters cannot force a fresh render.
 					const cache = edgeCache();
-					const digest = hash(JSON.stringify([title, siteName, host, fontFamily, monoFontFamily, theme, PLUGIN_VERSION]));
+					const digest = hash(JSON.stringify([content, families, config, PLUGIN_VERSION]));
 					const cacheKey = `${new URL(ctx.request.url).origin}/_emdash/api/plugins/${PLUGIN_ID}/${ROUTE}/${encodeURIComponent(collection)}/${encodeURIComponent(id)}/${digest}`;
 					const cached = await cache?.match(cacheKey).catch(() => undefined);
 					if (cached?.ok) return pngResponse(new Uint8Array(await cached.arrayBuffer()));
 
-					if (!ctx.http) return textResponse(500, "Network access is not available");
-					const fetcher: HttpFetch = (url, init) => ctx.http!.fetch(url, init);
-					const bodyText = glyphs(title, siteName, [...siteName.trim()][0]?.toUpperCase() ?? "");
-					let fonts: Array<{ name: string; data: ArrayBuffer; weight: 400 | 500 | 700 }>;
-					try {
-						const [bold, mono] = await Promise.all([
-							loadGoogleFont(fetcher, fontFamily, 700, bodyText),
-							host ? loadGoogleFont(fetcher, monoFontFamily, 500, glyphs(host)) : Promise.resolve(null),
-						]);
-						fonts = [{ name: "body", data: bold, weight: 700 }];
-						if (mono) fonts.push({ name: "mono", data: mono, weight: 500 });
-					} catch (error) {
-						ctx.log.warn("Font load failed", { error: error instanceof Error ? error.message : String(error) });
-						return textResponse(503, "Font unavailable");
-					}
-
-					const png = await renderPng(buildCard({ title, siteName, host }, theme), fonts);
+					const png = await render(ctx, content);
+					if (!(png instanceof Uint8Array)) return png;
 					await cache
 						?.put(cacheKey, new Response(png, { headers: { "Content-Type": "image/png", "Cache-Control": CACHE_CONTROL } }))
 						.catch(() => undefined);
 					return pngResponse(png);
+				},
+			},
+			// Signed-in admins only (plugins:manage). Not cached: it is for trying out a design.
+			[PREVIEW_ROUTE]: {
+				methods: ["GET"],
+				request: { body: "none" },
+				response: "raw",
+				handler: async (ctx: RouteContext) => {
+					const query = (ctx.input ?? {}) as Record<string, unknown>;
+					const collection = typeof query.collection === "string" ? query.collection : "";
+					const id = typeof query.id === "string" ? query.id.slice(0, 100) : "";
+					let content: CardContent;
+					if (collection && id) {
+						const entry = (await ctx.content?.get(collection, id)) as EntryLike | null | undefined;
+						if (!entry) return textResponse(404, "Not found");
+						content = contentFor(ctx, titleOf(entry), entry.publishedAt ?? new Date());
+					} else {
+						const title = typeof query.title === "string" && query.title.trim() ? query.title.trim().slice(0, 200) : PREVIEW_TITLE;
+						content = contentFor(ctx, title, new Date());
+					}
+					const png = await render(ctx, content);
+					return png instanceof Uint8Array ? pngResponse(png) : png;
 				},
 			},
 		},
