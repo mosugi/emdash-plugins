@@ -16,8 +16,8 @@ The skill itself is written in Japanese.
 - **Your EmDash site's MCP server** (`https://<your-site>/_emdash/api/mcp`)
   connected in Claude.
 - **[`@mosugi/emdash-plugin-external-media`](../../packages/external-media)**
-  installed on the site, with the `SELF` service binding for in-place
-  replacement.
+  2.0 or later installed on the site, with the `SELF` service binding for
+  in-place replacement.
 - Optional, for featured images in a fixed look: a brand template for the
   site in Canva (e.g. 1200×630 with text fields such as `title` and
   `category`). The skill finds it with Canva's brand template search by the
@@ -46,8 +46,9 @@ Ask in your own words, for example:
 - 「この記事の本文に、内容に合う画像を2枚入れて」
 - 「2つ目の画像を差し替えて」
 
-Changes are saved as drafts. Replacing an existing featured image overwrites
-the published file, so Claude asks before doing it.
+Changes are saved as drafts. Replacing an image that is already set can
+overwrite the published file, so the plugin refuses without `overwrite` and
+Claude asks you first.
 
 ## License
 

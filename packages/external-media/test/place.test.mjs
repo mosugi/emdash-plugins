@@ -1,0 +1,82 @@
+// Checks Place_From_Url and Source_Get against a mocked plugin context. Run after `pnpm build`.
+import assert from "node:assert/strict";
+const { createPlugin } = await import(new URL("../dist/index.js", import.meta.url).href);
+
+const png = new Uint8Array(24); png.set([0x89,0x50,0x4e,0x47]); new DataView(png.buffer).setUint32(16, 100); new DataView(png.buffer).setUint32(20, 50);
+function makeCtx(input, { entryData, fields, media = {} }) {
+  const store = { data: structuredClone(entryData), updates: [], media: structuredClone(media), kv: new Map() };
+  let n = 0;
+  const ctx = {
+    input,
+    request: new Request("https://site.example/_emdash/api/x", { headers: { authorization: "Bearer t" } }),
+    log: { info() {}, warn() {} },
+    kv: { get: async (k) => store.kv.get(k), set: async (k, v) => store.kv.set(k, v), delete: async (k) => store.kv.delete(k), list: async () => [] },
+    http: { fetch: async () => new Response(png, { headers: { "content-type": input.__type ?? "image/png" } }) },
+    schema: { getCollection: async (slug) => (slug === "articles" ? { slug, fields } : null), listCollections: async () => [] },
+    content: {
+      get: async (c, id) => (id === "E1" ? { id, status: "draft", data: store.data } : null),
+      update: async (c, id, data) => { store.updates.push(data); Object.assign(store.data, data); return { id, status: "draft" }; },
+      list: async () => ({ items: [], hasMore: false }),
+    },
+    media: {
+      get: async (id) => store.media[id] ?? null,
+      upload: async (filename, mimeType) => { const id = `M${++n}`; store.media[id] = { id, filename, mimeType, url: `/m/${id}` }; return { mediaId: id, storageKey: id, url: `/m/${id}` }; },
+      updateMetadata: async () => {},
+    },
+  };
+  return { ctx, store };
+}
+const plugin = createPlugin({}, { selfFetcher: null });
+const place = plugin.routes["place-image"].handler;
+const sget = plugin.routes["source-get"].handler;
+const url = "https://export-download.canva.com/x.png";
+const two = [{ slug: "cover", type: "image" }, { slug: "thumb", type: "image" }, { slug: "body", type: "portableText" }];
+const one = [{ slug: "cover", type: "image" }, { slug: "body", type: "portableText" }];
+
+// ambiguous field
+let r = await place(makeCtx({ url, collection: "articles", id: "E1" }, { entryData: {}, fields: two }).ctx);
+assert.equal(r.error, "AMBIGUOUS_FIELD"); assert.deepEqual(r.candidates, ["cover", "thumb"]);
+// inferred field, empty -> added
+let t = makeCtx({ url, collection: "articles", id: "E1", source: "https://www.canva.com/design/DAAAAAAAAAA/edit" }, { entryData: {}, fields: one });
+r = await place(t.ctx); assert.equal(r.mode, "added"); assert.equal(r.field, "cover"); assert.equal(t.store.data.cover.id, "M1");
+// existing without overwrite -> EXISTS, no change
+t = makeCtx({ url, collection: "articles", id: "E1" }, { entryData: { cover: { id: "OLD", provider: "local" } }, fields: one, media: { OLD: { id: "OLD", mimeType: "image/jpeg" } } });
+r = await place(t.ctx); assert.equal(r.error, "EXISTS"); assert.equal(r.current.mediaId, "OLD"); assert.equal(t.store.updates.length, 0);
+// overwrite, different type, no SELF -> swapped
+r = await place(makeCtx({ url, collection: "articles", id: "E1", overwrite: true }, { entryData: { cover: { id: "OLD", provider: "local" } }, fields: one, media: { OLD: { id: "OLD", mimeType: "image/jpeg" } } }).ctx);
+assert.equal(r.mode, "swapped"); assert.equal(r.previousMediaId, "OLD"); assert.ok(r.warnings[0].includes("image/png"));
+// insert after block
+t = makeCtx({ url, collection: "articles", id: "E1", insertAfter: "b1", alt: "a" }, { entryData: { body: [{ _key: "b1", _type: "block" }, { _key: "b2", _type: "block" }] }, fields: one });
+r = await place(t.ctx); assert.equal(r.mode, "inserted"); assert.equal(r.field, "body");
+assert.deepEqual(t.store.data.body.map((b) => b._type), ["block", "image", "block"]); assert.equal(t.store.data.body[1]._key, r.blockKey);
+// insert at end of empty body
+t = makeCtx({ url, collection: "articles", id: "E1", insertAt: "end" }, { entryData: {}, fields: one });
+r = await place(t.ctx); assert.equal(r.mode, "inserted"); assert.equal(t.store.data.body.length, 1);
+// bad insertAfter key -> no download/update
+t = makeCtx({ url, collection: "articles", id: "E1", insertAfter: "zz" }, { entryData: { body: [] }, fields: one });
+r = await place(t.ctx); assert.equal(r.error, "BLOCK_NOT_FOUND"); assert.equal(t.store.updates.length, 0);
+// two targets
+r = await place(makeCtx({ url, collection: "articles", id: "E1", blockKey: "a", insertAt: "end" }, { entryData: {}, fields: one }).ctx);
+assert.equal(r.error, "INVALID_INPUT");
+// wrong field type
+r = await place(makeCtx({ url, collection: "articles", id: "E1", field: "body" }, { entryData: {}, fields: one }).ctx);
+assert.equal(r.error, "INVALID_FIELD"); assert.deepEqual(r.candidates, ["cover"]);
+// missing collection
+r = await place(makeCtx({ url, id: "E1" }, { entryData: {}, fields: one }).ctx); assert.equal(r.error, "INVALID_INPUT");
+// source-get with inferred field
+t = makeCtx({ collection: "articles", id: "E1" }, { entryData: { cover: { id: "OLD", provider: "local" } }, fields: one });
+t.store.kv.set("source:OLD", "https://www.canva.com/design/DAAAAAAAAAA/edit");
+r = await sget(t.ctx); assert.equal(r.mediaId, "OLD"); assert.ok(r.source.includes("canva"));
+console.log("place: ok");
+{
+  const calls = [];
+  const self = { fetch: async (req) => { calls.push(`${req.method} ${new URL(req.url).pathname}`);
+    if (req.method === "PUT") return Response.json({ success: true, data: { item: { storageKey: "k2" } } });
+    return Response.json({ success: true, data: { items: [], coverage: { status: "complete" } } }); } };
+  const p2 = createPlugin({}, { selfFetcher: self });
+  const t = makeCtx({ url, collection: "articles", id: "E1", overwrite: true }, { entryData: { cover: { id: "OLD", provider: "local" } }, fields: one, media: { OLD: { id: "OLD", mimeType: "image/png" } } });
+  const r = await p2.routes["place-image"].handler(t.ctx);
+  assert.equal(r.mode, "replaced"); assert.equal(r.mediaId, "OLD"); assert.equal(r.width, 100);
+  assert.ok(calls.includes("PUT /_emdash/api/media/OLD/replace"));
+  console.log("place in place: ok");
+}

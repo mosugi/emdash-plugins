@@ -20,3 +20,4 @@ jobs:
       - run: pnpm install --frozen-lockfile
       - run: pnpm run typecheck
       - run: pnpm run build
+      - run: pnpm -r --if-present run test

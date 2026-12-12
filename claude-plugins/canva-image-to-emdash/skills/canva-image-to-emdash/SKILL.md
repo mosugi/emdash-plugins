@@ -5,7 +5,7 @@ description: "Canvaで画像を作ってEmDashサイトの記事に入れると�
 
 # Canva画像をEmDash記事に入れる
 
-対象：接続中のいずれかのEmDashサイトのMCPと、そのサイトに入っている external-media プラグインのツール（`external-media__Import_From_Url`、`external-media__Replace_From_Url`、`external-media__Source_Get`、`external-media__Source_Set`）。Canvaのコネクタ（Canva MCP）。
+対象：接続中のいずれかのEmDashサイトのMCPと、そのサイトに入っている external-media プラグインのツール（`external-media__Place_From_Url`、`external-media__Import_From_Url`、`external-media__Source_Get`、`external-media__Source_Set`）。Canvaのコネクタ（Canva MCP）。
 
 | やりたいこと | 使う手順 |
 | --- | --- |
@@ -16,7 +16,7 @@ description: "Canvaで画像を作ってEmDashサイトの記事に入れると�
 
 - **Canvaのコネクタ**：Claudeの設定で Canva を接続しておく。アイキャッチにブランドテンプレートを使う場合（B1）は、ブランドテンプレートが使えるCanvaのプラン（Pro / Teams など）が必要。テンプレートなし（B2・B3）なら不要。
 - **EmDashサイトのMCP**：サイトの `/_emdash/api/mcp` をコネクタとして接続しておく。
-- **external-media プラグイン**：サイトに `@mosugi/emdash-plugin-external-media` を入れておく。差し替えには `wrangler.jsonc` の `SELF` サービスバインディングも必要（プラグインのREADMEを参照）。
+- **external-media プラグイン**：サイトに `@mosugi/emdash-plugin-external-media`（2.0以降）を入れておく。同じメディアIDのままの差し替えには `wrangler.jsonc` の `SELF` サービスバインディングも必要（なければ新しいメディアとして付け替わる。プラグインのREADMEを参照）。
 
 どれかが欠けていたら、何が足りないかをユーザーに伝えて止める。
 
@@ -30,8 +30,9 @@ description: "Canvaで画像を作ってEmDashサイトの記事に入れると�
 ## 0. 確認（最初に必ず）
 
 1. **どのサイトか**：EmDashのMCPが複数つながっている場合がある。依頼の記事がどのサイトのものかを、`settings_get` のサイト名や `search` / `content_get` で記事が見つかるかで確かめる。分からなければユーザーに1行で聞く。以降はそのサイトのMCPだけを使い、`settings_get` で取ったサイト名を「サイト名」として使う。
-2. **external-media があるか**：そのサイトのMCPに `external-media__*` のツールがあるか確かめる。なければ取り込みはできないので、プラグインの導入が必要だとユーザーに伝えて止める。代わりに管理画面から手で入れる前提で、書き出しURLだけ渡すことはできる。
-3. **Canvaのフォルダ**：`search-folders` でサイト名のフォルダを探し、なければ `create-folder` で作る。以降に作る生成画像とデザインは、`move-item-to-folder` でこのフォルダに入れる。
+2. **external-media があるか**：そのサイトのMCPに `external-media__Place_From_Url` があるか確かめる。なければ取り込みはできないので、プラグインの導入（`Replace_From_Url` しかない場合は 2.0 への更新）が必要だとユーザーに伝えて止める。代わりに管理画面から手で入れる前提で、書き出しURLだけ渡すことはできる。
+3. **記事のコレクションとフィールド**：記事のコレクション（例：`posts`）を `content_get` の結果で確かめる。フィールド名はサイトごとに違う。画像フィールドや本文（Portable Text）フィールドがコレクションに1つずつなら、以降のツールで `field` を省略してよい。`AMBIGUOUS_FIELD` が返ったら `candidates` からアイキャッチ・本文に当たるものを選び、`field` を付けて呼び直す。迷うときは `schema_get_collection` でラベルを見る。
+4. **Canvaのフォルダ**：`search-folders` でサイト名のフォルダを探し、なければ `create-folder` で作る。以降に作る生成画像とデザインは、`move-item-to-folder` でこのフォルダに入れる。
 
 ## A. 本文の画像
 
@@ -63,16 +64,16 @@ description: "Canvaで画像を作ってEmDashサイトの記事に入れると�
 2. 指定がなければ、まず `search-brand-templates` でサイトのテンプレートを探す（B1の「テンプレートを決める」）。見つかればB1で作る。
 3. 見つからなければ、B2とB3のどちらにするかユーザーに1行で聞く。
 
-作り直しは、前と同じ作り方にする。`external-media__Source_Get` で元デザインを開き、`get-design-dataset` で差し込み項目があればB1、なければデザイン名の接頭辞（下記）で見分ける。ユーザーが別の作り方を求めたときはそれに従う。
+作り直しは、前と同じ作り方にする。`external-media__Source_Get`（collection、id）で元デザインを開き、`get-design-dataset` で差し込み項目があればB1、なければデザイン名の接頭辞（下記）で見分ける。ユーザーが別の作り方を求めたときはそれに従う。
 
 ### 共通の手順
 
 1. **記事を読む**：そのサイトのMCPの `content_get` で、記事ID（ULID）、タイトル、カテゴリなどアイキャッチに使う項目、今のアイキャッチの有無を取る。フィールド名はサイトごとに違うことがあるので、返り値で確かめる。
-2. **作り直しか確認**：アイキャッチがある記事は `external-media__Source_Get`（id と field: `featured_image`）で元デザインのURLを見る。
+2. **作り直しか確認**：アイキャッチがある記事は `external-media__Source_Get`（collection、id、必要なら field）で元デザインのURLを見る。
 3. **B1〜B3のどれかで作る**（下記）。デザイン名は `アイキャッチ - <記事タイトル>`（B1）、`アイキャッチ（AI） - <記事タイトル>`（B2）、`アイキャッチ（画像） - <記事タイトル>`（B3）。
 4. **フォルダに入れる**：できたデザインを `move-item-to-folder` でサイト名のフォルダに入れる。
 5. **書き出し**：`export-design` に `{"type":"jpg","quality":85,"width":1200,"pages":[<アイキャッチのページ>]}`。アイキャッチのページだけを書き出す。B1でテンプレートの幅が1200pxでなければ、その幅にする。
-6. **C. 取り込み** へ進む（対象は `featured_image`）。
+6. **C. 取り込み** へ進む（対象はアイキャッチの画像フィールド）。
 
 ### B1. テンプレート
 
@@ -115,18 +116,20 @@ description: "Canvaで画像を作ってEmDashサイトの記事に入れると�
 
 ## C. 取り込み（共通）
 
+記事への取り込みは `external-media__Place_From_Url` 1つで行う。共通で渡すもの：`collection`、`id`（記事ID）、`url`（書き出しURL）、`alt`、`source`。
+
 `source` には必ずデザインの編集URL（`https://www.canva.com/design/<デザインID>/edit`）を渡す。後で `Source_Get` から同じデザインを開き直せる。
 
-- **本文に新しく入れる**：`external-media__Import_From_Url`（url に書き出しURL、filename、alt、source）。返ってきた mediaId と url で、Portable Text の画像ブロックを入れる。
-  ```json
-  {"_type":"image","_key":"…","asset":{"_ref":"<mediaId>","url":"<url>"},"alt":"…"}
-  ```
-  記事は `content_create` / `content_update` で下書きとして保存する（公開はユーザーの指示があるまでしない）。
-- **本文の画像を差し替える**：`external-media__Replace_From_Url`（id は記事ID、field: `content`、blockKey は画像ブロックの `_key`、url、source）。メディアIDは変わらず、本文の修正は不要。
-- **アイキャッチを付ける・差し替える**：`external-media__Replace_From_Url`（id は記事ID、field は省略で `featured_image`、url、alt、source）。
-  - アイキャッチがなければ新しく追加して設定される（公開済みの記事は下書きの変更になる）。
-  - あれば同じメディアIDのまま上書きされ、公開中のページにもすぐ反映される。元に戻せないので、差し替え前にユーザーに確認する。
-  - 今のアイキャッチがJPGでない場合は形式が違うため差し替えられない。その場合は `Import_From_Url` で新しく取り込み、`content_update` で `featured_image` に設定する（下書きとして保存）。
+- **本文に新しく入れる**：`insertAfter` に直前のブロックの `_key`（`content_get` で確かめる）、または `insertAt: "start"` / `"end"`。画像ブロックの作成と本文の保存はツールが行う。返ってきた `blockKey` が新しいブロックの `_key`。
+- **アイキャッチを付ける**：対象を指定しない（画像フィールドが複数あれば `field` を付ける）。
+- **本文の画像を差し替える**：`blockKey` に画像ブロックの `_key`、`overwrite: true`。
+- **アイキャッチを差し替える**：`overwrite: true`。
+
+差し替えの扱い：
+
+- `overwrite` なしで既に画像があると `EXISTS` が返り、何も変わらない。差し替えは元に戻せず公開中のページにもすぐ出るので、`current` の画像を示してユーザーに確認してから `overwrite: true` で呼び直す。
+- 結果の `mode` をユーザーに伝える。`replaced`：同じメディアIDのまま上書き（その画像を使う全ページに反映）。`swapped`：形式が違うなどで新しいメディアとして付け替え（この記事だけ。公開済みの記事は下書きの変更になる）。`added` / `inserted`：新しく追加（公開済みの記事は下書きの変更）。
+- 記事の公開はユーザーの指示があるまでしない。
 
 ## 注意
 
