@@ -67,6 +67,11 @@ test("reads caption and accessibility text from the source", () => {
   assert.equal(parseMeta("sequenceDiagram\n  accDescr: 一行の説明\n  A->>B: hi").accDescr, "一行の説明");
 });
 
+test("unquotes XY chart categories", () => {
+  const r = check('xychart-beta\n  x-axis ["1月", "2月", 3月]\n  bar [3, 5, 4]');
+  assert.deepEqual(r.labels.filter((l) => l.includes("月")), ["1月", "2月", "3月"]);
+});
+
 test("check returns ascii and warns on wide diagrams", () => {
   const r = check(flow);
   assert.equal(r.ok, true);

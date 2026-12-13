@@ -31,6 +31,9 @@ export const DIAGRAM_TYPES: Record<string, string> = {
 	"xychart-beta": "xychart",
 };
 
+/** Space around the diagram inside the SVG, in px (beautiful-mermaid's default is 40). The figure's margins do the rest. */
+const PADDING = 16;
+
 /** Colour roles a site can set as `--mermaid-<role>`. */
 const ENRICHMENTS = ["line", "accent", "muted", "surface", "border"] as const;
 
@@ -137,7 +140,36 @@ export function parseMeta(code: string): DiagramMeta {
 		else accDescr = text.trim() || null;
 		return "";
 	});
-	return { title, accTitle, accDescr: accDescr || null, body };
+	return { title, accTitle, accDescr: accDescr || null, body: unquoteCategories(body) };
+}
+
+/** Split a bracketed list on commas that are outside double quotes. */
+function splitList(list: string): string[] {
+	const items: string[] = [];
+	let current = "";
+	let quoted = false;
+	for (const ch of list) {
+		if (ch === '"') quoted = !quoted;
+		if (ch === "," && !quoted) {
+			items.push(current);
+			current = "";
+		} else current += ch;
+	}
+	items.push(current);
+	return items.map((item) => item.trim());
+}
+
+/**
+ * Mermaid lets XY chart categories be quoted (`x-axis ["1月", "2月"]`), but
+ * beautiful-mermaid draws the quotes. Unquote them; a quoted category that
+ * contains a comma is left as is, since it cannot be written unquoted.
+ */
+export function unquoteCategories(body: string): string {
+	return body.replace(/^([ \t]*x-axis\b[^\[\n]*)\[([^\]\n]*)\]/gm, (line, head: string, list: string) => {
+		const items = splitList(list);
+		if (items.some((item) => /^".*,.*"$/.test(item))) return line;
+		return `${head}[${items.map((item) => (/^".*"$/.test(item) ? item.slice(1, -1) : item)).join(", ")}]`;
+	});
 }
 
 /** The source as beautiful-mermaid reads it. */
@@ -251,7 +283,7 @@ export function renderDiagram(code: string, options: RenderOptions = {}): Render
 	try {
 		// Colours are replaced by CSS variables in makeInlineable(); transparent
 		// keeps the page background behind the diagram.
-		raw = withGlobal(() => renderMermaidSVG(meta.body, { transparent: true }));
+		raw = withGlobal(() => renderMermaidSVG(meta.body, { transparent: true, padding: PADDING }));
 	} catch (error) {
 		return { ok: false, error: "INVALID_DIAGRAM", message: errorMessage(error) };
 	}
