@@ -1,6 +1,6 @@
 {
   "name": "@mosugi/emdash-plugin-external-media",
-  "version": "2.1.0",
+  "version": "3.0.0",
   "description": "EmDash plugin that imports images from allowed URLs (e.g. Canva exports) or one-time upload URLs into the media library, replaces media files in place and places images in Portable Text, exposed as MCP tools",
   "type": "module",
   "author": "mosugi",
