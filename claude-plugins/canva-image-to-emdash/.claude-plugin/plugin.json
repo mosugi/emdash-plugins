@@ -1,6 +1,6 @@
 {
   "name": "canva-image-to-emdash",
-  "version": "1.0.0",
+  "version": "2.0.0",
   "description": "Canvaで画像を作ってEmDashサイトの記事に入れる（本文画像の生成・差し替え、ブランドテンプレートからのアイキャッチ作成）。external-media プラグインと組み合わせて使う。",
   "author": {
     "name": "mosugi"
