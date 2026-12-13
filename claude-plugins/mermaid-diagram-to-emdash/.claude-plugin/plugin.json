@@ -1,7 +1,7 @@
 {
   "name": "mermaid-diagram-to-emdash",
   "version": "1.0.0",
-  "description": "EmDashサイトの記事に図解を入れる（記事を読んで図にする箇所を選び、Mermaidで描いて確かめ、図解ブロックとして本文に入れる・直す）。mermaid プラグインと組み合わせて使う。",
+  "description": "EmDashサイトの記事に図解を入れる（記事を読んで図にする箇所を選び、Mermaidで描いて確かめ、言語mermaidのコードブロックとして本文に入れる・直す）。mermaid プラグインと組み合わせて使う。",
   "author": {
     "name": "mosugi"
   },

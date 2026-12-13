@@ -1,20 +1,24 @@
 /**
- * mermaid: diagrams written in Mermaid, kept in entries as text and drawn as
- * SVG on the server when the page renders (beautiful-mermaid, no browser
- * JavaScript, works on Cloudflare Workers).
+ * mermaid: Mermaid diagrams written as ordinary code blocks, as in Notion.
  *
- * - A "図解（Mermaid）" block in the Portable Text editor's / menu, with the
- *   source, a caption and a description for screen readers. Stored as
- *   `{ _type: "mermaid", code, caption, alt }`.
- * - An Astro component (componentsEntry `./astro`) that renders the block as
- *   an inline SVG coloured by the site's CSS custom properties, so it follows
- *   light and dark themes.
+ * A Portable Text code block whose language is `mermaid` is drawn as an SVG
+ * on the server when the page renders (beautiful-mermaid, no browser
+ * JavaScript, works on Cloudflare Workers). Every other code block renders as
+ * before. Nothing new is stored: without this plugin the same block shows as
+ * a code block with the source.
+ *
+ * - Caption and description are part of the source, in Mermaid's own syntax:
+ *   `title:` in the front matter becomes the figure caption, and `accTitle` /
+ *   `accDescr` the SVG's accessible name and description.
+ * - The componentsEntry (`./astro`) replaces the `code` block component and
+ *   hands non-mermaid blocks to EmDash's own `Code` component.
  * - MCP tools:
  *   - `mermaid__Diagram_Check`: render a source without saving and report
- *     the diagram type, size, a plain-text drawing and any problem.
- *   - `mermaid__Diagram_Place`: insert a diagram block into a Portable Text
- *     field, or change an existing one. The source is checked first, so a
- *     diagram that does not render is never saved.
+ *     the diagram type, size, the labels drawn, a plain-text drawing and any
+ *     problem.
+ *   - `mermaid__Diagram_Place`: insert a mermaid code block into a Portable
+ *     Text field, or change an existing one. The source is checked first, so
+ *     a diagram that does not render is never saved.
  */
 import { z } from "astro/zod";
 import { definePlugin } from "emdash";
@@ -22,8 +26,8 @@ import type { PluginDescriptor, RouteContext } from "emdash";
 import pkg from "../package.json" with { type: "json" };
 import { DIAGRAM_TYPES, drawnLabels, renderAscii, renderDiagram } from "./render.ts";
 
-export { DIAGRAM_TYPES, drawnLabels, renderDiagram, renderDiagramCached, renderAscii } from "./render.ts";
-export type { RenderedDiagram, DiagramError } from "./render.ts";
+export { DIAGRAM_TYPES, drawnLabels, parseMeta, renderDiagram, renderDiagramCached, renderAscii } from "./render.ts";
+export type { RenderedDiagram, DiagramError, DiagramMeta } from "./render.ts";
 
 type ContentItem = NonNullable<Awaited<ReturnType<NonNullable<RouteContext["content"]>["get"]>>>;
 
@@ -31,8 +35,9 @@ const PLUGIN_ID = "mermaid";
 const PLUGIN_VERSION: string = pkg.version;
 const ENTRYPOINT: string = pkg.name;
 
-/** Portable Text `_type` of the diagram block. */
-export const BLOCK_TYPE = "mermaid";
+/** Portable Text `_type` and `language` of a diagram block. */
+export const BLOCK_TYPE = "code";
+export const LANGUAGE = "mermaid";
 
 /** Width above which a diagram is shrunk noticeably on phones. */
 const WIDE = 720;
@@ -44,7 +49,7 @@ const codeSchema = z
 	.min(1)
 	.max(MAX_CODE)
 	.describe(
-		`Mermaid source. Supported: ${Object.keys(DIAGRAM_TYPES).join(", ")}. Labels with spaces, punctuation or Japanese go in quotes, e.g. A["記事を書く"].`,
+		`Mermaid source. Supported: ${Object.keys(DIAGRAM_TYPES).join(", ")}. Labels with spaces, punctuation or Japanese go in quotes, e.g. A["記事を書く"]. Put the caption in front matter (---\ntitle: …\n---) and a description for screen readers in an accDescr: line; both stay in the code block.`,
 	);
 
 const checkInput = z.object({ code: codeSchema });
@@ -60,15 +65,9 @@ const placeInput = z.object({
 			"Portable Text field. Omit when the collection has only one; otherwise the call fails with AMBIGUOUS_FIELD and lists the candidates.",
 		),
 	code: codeSchema,
-	caption: z.string().max(300).optional().describe("Caption shown under the diagram. Omit for none."),
-	alt: z
-		.string()
-		.max(1000)
-		.optional()
-		.describe("What the diagram shows, in a sentence or two, for screen readers and search. Recommended."),
-	blockKey: z.string().min(1).optional().describe("_key of an existing mermaid block to change."),
-	insertAfter: z.string().min(1).optional().describe("Insert a new diagram block after the block with this _key."),
-	insertAt: z.enum(["start", "end"]).optional().describe("Insert a new diagram block at the start or the end of the field."),
+	blockKey: z.string().min(1).optional().describe("_key of an existing code block to change. It becomes a mermaid block."),
+	insertAfter: z.string().min(1).optional().describe("Insert a new mermaid code block after the block with this _key."),
+	insertAt: z.enum(["start", "end"]).optional().describe("Insert a new mermaid code block at the start or the end of the field."),
 });
 
 const errorFields = {
@@ -84,6 +83,9 @@ const checkOutput = z.object({
 	diagramType: z.string().optional(),
 	width: z.number().optional(),
 	height: z.number().optional(),
+	title: z.string().nullable().optional(),
+	accTitle: z.string().nullable().optional(),
+	accDescr: z.string().nullable().optional(),
 	labels: z.array(z.string()).optional(),
 	ascii: z.string().nullable().optional(),
 });
@@ -111,6 +113,7 @@ export function mermaidPlugin(options: MermaidPluginOptions = {}): PluginDescrip
 		version: PLUGIN_VERSION,
 		format: "native",
 		entrypoint: ENTRYPOINT,
+		// Replaces the `code` block component; other languages go to EmDash's own.
 		componentsEntry: `${ENTRYPOINT}/astro`,
 		options,
 	};
@@ -139,6 +142,9 @@ export function check(code: string): CheckResult {
 		diagramType: rendered.diagramType,
 		width: rendered.width,
 		height: rendered.height,
+		title: rendered.title,
+		accTitle: rendered.accTitle,
+		accDescr: rendered.accDescr,
 		labels: drawnLabels(rendered.svg),
 		ascii: renderAscii(code),
 		...(warnings.length ? { warnings } : {}),
@@ -179,15 +185,9 @@ async function editableData(ctx: RouteContext, collection: string, entry: Conten
 	return draft ? draft.data : null;
 }
 
-/** The stored block: only the keys the editor's form uses, empty ones left out. */
-export function diagramBlock(key: string, input: { code: string; caption?: string; alt?: string }) {
-	return {
-		_type: BLOCK_TYPE,
-		_key: key,
-		...(input.caption?.trim() ? { caption: input.caption.trim() } : {}),
-		code: input.code,
-		...(input.alt?.trim() ? { alt: input.alt.trim() } : {}),
-	};
+/** The stored block: an ordinary Portable Text code block in Mermaid. */
+export function diagramBlock(key: string, code: string) {
+	return { _type: BLOCK_TYPE, _key: key, language: LANGUAGE, code };
 }
 
 async function place(ctx: RouteContext): Promise<PlaceResult> {
@@ -218,14 +218,10 @@ async function place(ctx: RouteContext): Promise<PlaceResult> {
 		const index = blocks.findIndex((b) => isRecord(b) && b._key === input.blockKey);
 		const block = blocks[index];
 		if (!isRecord(block) || block._type !== BLOCK_TYPE) {
-			return fail("BLOCK_NOT_FOUND", `No ${BLOCK_TYPE} block with _key ${input.blockKey} in ${field}`);
+			return fail("BLOCK_NOT_FOUND", `No code block with _key ${input.blockKey} in ${field}`);
 		}
-		// Caption and description stay unless given.
-		blocks[index] = diagramBlock(input.blockKey, {
-			code: input.code,
-			caption: input.caption ?? (typeof block.caption === "string" ? block.caption : undefined),
-			alt: input.alt ?? (typeof block.alt === "string" ? block.alt : undefined),
-		});
+		// Keep anything else the block carries (e.g. filename); replace language and code.
+		blocks[index] = { ...block, ...diagramBlock(input.blockKey, input.code) };
 		mode = "updated";
 		blockKey = input.blockKey;
 	} else {
@@ -236,7 +232,7 @@ async function place(ctx: RouteContext): Promise<PlaceResult> {
 			at = index + 1;
 		}
 		blockKey = newBlockKey();
-		blocks.splice(at, 0, diagramBlock(blockKey, input));
+		blocks.splice(at, 0, diagramBlock(blockKey, input.code));
 		mode = "inserted";
 	}
 
@@ -249,34 +245,6 @@ export function createPlugin(_options: MermaidPluginOptions = {}) {
 		id: PLUGIN_ID,
 		version: PLUGIN_VERSION,
 		capabilities: ["content:write", "content:revisions:read", "schema:read"],
-		admin: {
-			portableTextBlocks: [
-				{
-					type: BLOCK_TYPE,
-					label: "図解（Mermaid）",
-					icon: "code",
-					category: "Media",
-					description: "Mermaidで書いた図（フローチャート、シーケンス図、状態遷移図など）",
-					fields: [
-						{ type: "text_input", action_id: "caption", label: "キャプション", placeholder: "図の下に表示（省略可）" },
-						{
-							type: "text_input",
-							action_id: "code",
-							label: "Mermaid",
-							multiline: true,
-							placeholder: 'graph TD\n  A["記事を書く"] --> B["図を入れる"]',
-						},
-						{
-							type: "text_input",
-							action_id: "alt",
-							label: "図の説明",
-							multiline: true,
-							placeholder: "図が何を示しているか（スクリーンリーダー向け）",
-						},
-					],
-				},
-			],
-		},
 		routes: {
 			"diagram-check": {
 				methods: ["POST"],
@@ -299,7 +267,7 @@ export function createPlugin(_options: MermaidPluginOptions = {}) {
 			tools: {
 				Diagram_Check: {
 					description:
-						"Render Mermaid source the way the site will, without saving anything. Returns the diagram type, its width and height in px, labels (every text drawn, in order, repeats kept), a plain-text drawing of the layout (ascii, null when not available) and warnings (e.g. too wide for phones), or UNSUPPORTED_TYPE / INVALID_DIAGRAM with a message. The parser skips lines it cannot read instead of failing, so compare labels with the nodes, edge labels and messages you meant to draw: a missing one means its line has a syntax error. Use it to check and refine a diagram before mermaid__Diagram_Place.",
+						"Render Mermaid source the way the site will, without saving anything. Returns the diagram type, its width and height in px, the caption (title) and accessibility text (accTitle, accDescr) read from the source, labels (every text drawn, in order, repeats kept), a plain-text drawing of the layout (ascii, null when not available) and warnings (e.g. too wide for phones), or UNSUPPORTED_TYPE / INVALID_DIAGRAM with a message. The parser skips lines it cannot read instead of failing, so compare labels with the nodes, edge labels and messages you meant to draw: a missing one means its line has a syntax error. Use it to check and refine a diagram before mermaid__Diagram_Place.",
 					route: "diagram-check",
 					input: checkInput,
 					output: checkOutput,
@@ -307,7 +275,7 @@ export function createPlugin(_options: MermaidPluginOptions = {}) {
 				},
 				Diagram_Place: {
 					description:
-						"Put a Mermaid diagram into an entry's Portable Text field as a 図解（Mermaid） block: insert a new one (insertAfter a block's _key, or insertAt start / end) or change an existing one (blockKey of a block with _type 'mermaid'; caption and alt are kept unless given). The source is rendered first and nothing is saved if it fails. Published entries get a draft change, so nothing goes live until the entry is published. Read the entry with content_get first to choose the position.",
+						"Put a Mermaid diagram into an entry's Portable Text field as a code block with language 'mermaid', which the site draws as a diagram: insert a new one (insertAfter a block's _key, or insertAt start / end) or change an existing one (blockKey of a block with _type 'code'). Caption and description go in the source (front matter title, accDescr). The source is rendered first and nothing is saved if it fails. Published entries get a draft change, so nothing goes live until the entry is published. Read the entry with content_get first to choose the position.",
 					route: "diagram-place",
 					input: placeInput,
 					output: placeOutput,

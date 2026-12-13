@@ -1,7 +1,7 @@
 // Checks rendering and the MCP routes against a mocked plugin context. Run after `pnpm build`.
 import assert from "node:assert/strict";
 import { test } from "node:test";
-const { createPlugin, renderDiagram, check } = await import(new URL("../dist/index.js", import.meta.url).href);
+const { createPlugin, renderDiagram, check, parseMeta } = await import(new URL("../dist/index.js", import.meta.url).href);
 
 const flow = 'graph TD\n  A["記事を書く"] --> B{"図にする？"}\n  B -->|"する"| C["Mermaidで描く"]\n  B -->|"しない"| D["公開"]\n  C --> D';
 
@@ -53,6 +53,20 @@ test("reports bad sources", () => {
   assert.equal(fm.ok, true, fm.message);
 });
 
+test("reads caption and accessibility text from the source", () => {
+  const code = '---\ntitle: "公開までの流れ"\n---\ngraph TD\n  accTitle: 公開の流れ\n  accDescr {\n    下書きから\n    公開まで\n  }\n  A["下書き"] --> B["公開"]';
+  const meta = parseMeta(code);
+  assert.equal(meta.title, "公開までの流れ");
+  assert.equal(meta.accTitle, "公開の流れ");
+  assert.equal(meta.accDescr, "下書きから 公開まで");
+  assert.doesNotMatch(meta.body, /accTitle|accDescr|title:/);
+  const r = check(code);
+  assert.equal(r.ok, true);
+  assert.deepEqual(r.labels, ["下書き", "公開"]);
+  assert.equal(r.title, "公開までの流れ");
+  assert.equal(parseMeta("sequenceDiagram\n  accDescr: 一行の説明\n  A->>B: hi").accDescr, "一行の説明");
+});
+
 test("check returns ascii and warns on wide diagrams", () => {
   const r = check(flow);
   assert.equal(r.ok, true);
@@ -81,28 +95,28 @@ function makeCtx(input, data, fields = [{ slug: "body", type: "portableText" }])
 
 const body = [
   { _type: "block", _key: "p1", children: [{ _type: "span", text: "はじめに" }] },
-  { _type: "mermaid", _key: "m1", code: "graph LR\n  A --> B", caption: "古い図", alt: "AからB" },
+  { _type: "code", _key: "m1", language: "mermaid", code: "graph LR\n  A --> B" },
   { _type: "block", _key: "p2", children: [{ _type: "span", text: "おわりに" }] },
 ];
 
 test("Diagram_Place inserts after a block", async () => {
   const place = createPlugin().routes["diagram-place"].handler;
-  const t = makeCtx({ collection: "posts", id: "E1", code: flow, caption: "流れ", insertAfter: "p1" }, { body });
+  const t = makeCtx({ collection: "posts", id: "E1", code: flow, insertAfter: "p1" }, { body });
   const r = await place(t.ctx);
   assert.equal(r.ok, true, r.message);
   assert.equal(r.mode, "inserted");
   assert.equal(r.field, "body");
   const blocks = t.store.data.body;
   assert.equal(blocks.length, 4);
-  assert.deepEqual(blocks[1], { _type: "mermaid", _key: r.blockKey, caption: "流れ", code: flow });
+  assert.deepEqual(blocks[1], { _type: "code", _key: r.blockKey, language: "mermaid", code: flow });
 });
 
-test("Diagram_Place updates a block and keeps caption and alt", async () => {
+test("Diagram_Place updates a code block", async () => {
   const place = createPlugin().routes["diagram-place"].handler;
   const t = makeCtx({ collection: "posts", id: "E1", code: flow, blockKey: "m1" }, { body });
   const r = await place(t.ctx);
   assert.equal(r.mode, "updated");
-  assert.deepEqual(t.store.data.body[1], { _type: "mermaid", _key: "m1", caption: "古い図", code: flow, alt: "AからB" });
+  assert.deepEqual(t.store.data.body[1], { _type: "code", _key: "m1", language: "mermaid", code: flow });
 });
 
 test("Diagram_Place refuses bad input without saving", async () => {
@@ -130,11 +144,9 @@ test("Diagram_Place refuses bad input without saving", async () => {
   assert.deepEqual(r.candidates, ["body", "summary"]);
 });
 
-test("block definition", () => {
+test("plugin definition", () => {
   const plugin = createPlugin();
-  const block = plugin.admin.portableTextBlocks[0];
-  assert.equal(block.type, "mermaid");
-  assert.deepEqual(block.fields.map((f) => f.action_id), ["caption", "code", "alt"]);
+  assert.equal(plugin.admin?.portableTextBlocks, undefined);
   assert.deepEqual(Object.keys(plugin.mcp?.tools ?? {}).sort(), ["Diagram_Check", "Diagram_Place"]);
   assert.equal(plugin.mcp.tools.Diagram_Place.destructive, true);
   assert.equal(plugin.mcp.tools.Diagram_Check.destructive, false);

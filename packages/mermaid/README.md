@@ -1,11 +1,15 @@
 # @mosugi/emdash-plugin-mermaid
 
-EmDash native plugin for diagrams written in [Mermaid](https://mermaid.js.org/).
-Entries keep the diagram as text in a Portable Text block; the page draws it as
-an inline SVG on the server with
+EmDash native plugin that draws [Mermaid](https://mermaid.js.org/) code
+blocks as diagrams, as Notion does. Write a code block, set its language to
+`mermaid`, and the page shows the diagram instead of the source. It is drawn
+as an inline SVG on the server with
 [beautiful-mermaid](https://github.com/lukilabs/beautiful-mermaid) (no DOM,
-runs on Cloudflare Workers, no client-side JavaScript). Colours come from the
-site's CSS custom properties, so diagrams follow light and dark themes.
+runs on Cloudflare Workers, no client-side JavaScript), in colours taken from
+the site's CSS custom properties, so diagrams follow light and dark themes.
+
+Nothing new is stored: entries keep an ordinary code block. Without the
+plugin, the same block shows as a code block with the source.
 
 MCP tools let Claude check a diagram before saving it and put it into an
 entry. The [`mermaid-diagram-to-emdash`](../../claude-plugins/mermaid-diagram-to-emdash)
@@ -35,25 +39,46 @@ export default defineConfig({
 });
 ```
 
-The block's Astro component is registered with `<PortableText>` automatically
-(`componentsEntry`). After installing or upgrading, approve the plugin's MCP
-tools again in the admin if EmDash asks.
+The plugin's Astro component replaces the `code` block component in
+`<PortableText>` automatically (`componentsEntry`). Code blocks in any other
+language are passed to EmDash's own `Code` component and render as before.
+After installing or upgrading, approve the plugin's MCP tools again in the
+admin if EmDash asks.
 
-## Editor block
+A site that passes its own `code` component to `<PortableText components>`
+overrides this one. Render `Mermaid` from `@mosugi/emdash-plugin-mermaid/astro`
+for `mermaid` blocks there. Only one plugin can provide `code`.
 
-「図解（Mermaid）」 in the editor's / menu (category Media) opens a form with:
+## Writing a diagram
 
-| Field | Key | |
-| --- | --- | --- |
-| キャプション | `caption` | Shown under the diagram as `<figcaption>`. Optional. |
-| Mermaid | `code` | The Mermaid source. |
-| 図の説明 | `alt` | What the diagram shows, used as the SVG's `aria-label`. |
+In the editor, add a code block and set its language to `mermaid`. The
+caption and the text for screen readers are part of the source, in Mermaid's
+own syntax:
 
-Stored as `{ "_type": "mermaid", "_key": "…", "caption": "…", "code": "…", "alt": "…" }`.
+````md
+```mermaid
+---
+title: 公開までの流れ
+---
+graph TD
+  accTitle: 記事の公開フロー
+  accDescr: 下書きをプレビューで確認してから公開する
+  A["下書き"] --> B["プレビュー"] --> C["公開"]
+```
+````
+
+| Source | Rendered as |
+| --- | --- |
+| front matter `title:` | `<figcaption>` |
+| `accTitle:` | the SVG's `aria-label` (falls back to the title) |
+| `accDescr:` or `accDescr { … }` | `<desc>`, referenced by `aria-describedby` |
+
+These lines are removed before drawing (beautiful-mermaid would otherwise
+draw them as nodes).
 
 ## Rendering
 
-The component outputs
+A `mermaid` block renders as
 
 ```html
 <figure class="emdash-mermaid" data-diagram-type="flowchart">
@@ -65,8 +90,8 @@ The component outputs
 The SVG is made safe to inline: its styles are scoped to the diagram, its ids
 are prefixed per block, Google Fonts imports are removed (text uses the page's
 font), and its width and height scale down to the column. Rendered SVGs are
-cached in memory per isolate. A source that cannot be drawn is shown as a
-`<pre><code class="language-mermaid">` block instead.
+cached in memory per isolate. A source that cannot be drawn falls back to the
+ordinary code block.
 
 ### Theming
 
@@ -91,18 +116,19 @@ back as shown; the enrichment colours otherwise derive from `bg` and `fg`.
 
 ## MCP tools
 
-- **`mermaid__Diagram_Check`** `{ code }` — renders without saving. Returns
-  `diagramType`, `width`, `height`, `labels` (every text drawn, in order, repeats kept),
-  `ascii` (a plain-text drawing of the layout) and `warnings` (e.g. wider than
-  720px, which gets small on phones), or `UNSUPPORTED_TYPE`. The parser skips
-  lines it cannot read rather than failing, so `labels` is how to tell that
-  every node and message made it in.
-- **`mermaid__Diagram_Place`** `{ collection, id, field?, code, caption?, alt?, blockKey | insertAfter | insertAt }`
-  — inserts a diagram block (`insertAfter` a block's `_key`, or `insertAt`
-  `start` / `end`) or changes the one with `blockKey` (its caption and alt are
-  kept unless given). The source is rendered first and nothing is saved if it
-  fails. Works on the entry's draft revision, so published entries get a draft
-  change. Needs `content:edit_any`.
+- **`mermaid__Diagram_Check`** `{ code }`: renders without saving. Returns
+  `diagramType`, `width`, `height`, `title`, `accTitle`, `accDescr`, `labels`
+  (every text drawn, in order, repeats kept), `ascii` (a plain-text drawing of
+  the layout) and `warnings` (e.g. wider than 720px, which gets small on
+  phones), or `UNSUPPORTED_TYPE`. The parser skips lines it cannot read rather
+  than failing, so `labels` is how to tell that every node and message made it
+  in.
+- **`mermaid__Diagram_Place`** `{ collection, id, field?, code, blockKey | insertAfter | insertAt }`:
+  inserts a code block `{ _type: "code", language: "mermaid", code }`
+  (`insertAfter` a block's `_key`, or `insertAt` `start` / `end`) or changes
+  the code block with `blockKey`. The source is rendered first and nothing is
+  saved if it fails. Works on the entry's draft revision, so published entries
+  get a draft change. Needs `content:edit_any`.
 
 ## Notes
 
@@ -111,7 +137,7 @@ back as shown; the enrichment colours otherwise derive from `bg` and `fg`.
   without `nodejs_compat`; a diagram takes some milliseconds to draw once the
   engine has started, and repeated renders are served from the cache.
 - Only the diagram types above are drawn; pie, gantt, mindmap, timeline and
-  others are not supported by the renderer.
+  others fall back to the code block.
 - `style`, `classDef` and `%%{init}%%` colours are drawn as written and do not
   follow dark mode; leave colours to the theme.
 

@@ -4,11 +4,13 @@ A Claude skill that adds diagrams to an EmDash site's entries. Claude reads
 the article, picks the parts that are easier to follow as a diagram (steps
 and branches, exchanges between people or systems, state changes, data
 relations, numbers over time), writes them in Mermaid, checks the result with
-the site's renderer and inserts them as 図解（Mermaid） blocks. It can also
-revise diagrams already in an entry.
+the site's renderer and inserts them as code blocks in the `mermaid` language,
+which the plugin draws as diagrams (as Notion does). It can also revise
+diagrams already in an entry.
 
-The diagrams are stored as text and drawn by the site as SVG in its own
-colours, so they can be edited later in the admin like any other block.
+The diagrams are stored as ordinary code blocks and drawn by the site as SVG
+in its own colours, so they can be edited later in the admin like any other
+code block, and they stay readable as code if the plugin is removed.
 
 The skill itself is written in Japanese.
 

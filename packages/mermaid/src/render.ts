@@ -43,6 +43,11 @@ export interface RenderedDiagram {
 	height: number;
 	/** flowchart, sequence, state, class, er or xychart. */
 	diagramType: string;
+	/** `title` from the front matter, if any. */
+	title: string | null;
+	/** `accTitle` / `accDescr` from the source, if any. */
+	accTitle: string | null;
+	accDescr: string | null;
 }
 
 export interface DiagramError {
@@ -85,9 +90,59 @@ function errorMessage(error: unknown): string {
 	return error instanceof Error ? error.message : String(error);
 }
 
-/** The source without YAML front matter (`---` … `---`), which beautiful-mermaid does not read. */
+export interface DiagramMeta {
+	/** `title:` in the YAML front matter: the caption. */
+	title: string | null;
+	/** `accTitle:` / `accDescr:` (one line or `accDescr { … }`): for screen readers. */
+	accTitle: string | null;
+	accDescr: string | null;
+	/** The source without front matter and accessibility lines, as beautiful-mermaid reads it. */
+	body: string;
+}
+
+const FRONT_MATTER = /^\s*---\r?\n([\s\S]*?)\r?\n---[ \t]*(?:\r?\n|$)/;
+
+function unquote(value: string): string {
+	const v = value.trim();
+	return (v.startsWith('"') && v.endsWith('"')) || (v.startsWith("'") && v.endsWith("'")) ? v.slice(1, -1) : v;
+}
+
+/**
+ * Split off what beautiful-mermaid does not read but Mermaid defines: YAML
+ * front matter (its `title` is the diagram's caption) and the `accTitle` /
+ * `accDescr` accessibility lines, which beautiful-mermaid would otherwise draw
+ * as nodes. Everything stays in the code block's text.
+ */
+export function parseMeta(code: string): DiagramMeta {
+	let body = code;
+	let title: string | null = null;
+	const fm = body.match(FRONT_MATTER);
+	if (fm) {
+		const line = fm[1]!.split(/\r?\n/).find((l) => /^title\s*:/.test(l));
+		if (line) title = unquote(line.replace(/^title\s*:/, "")) || null;
+		body = body.slice(fm[0].length);
+	}
+	let accTitle: string | null = null;
+	let accDescr: string | null = null;
+	body = body.replace(/^[ \t]*accDescr\s*\{([\s\S]*?)\}[ \t]*(?:\r?\n|$)/m, (_, text: string) => {
+		accDescr = text
+			.split(/\r?\n/)
+			.map((l) => l.trim())
+			.filter(Boolean)
+			.join(" ");
+		return "";
+	});
+	body = body.replace(/^[ \t]*(accTitle|accDescr)\s*:(.*)(?:\r?\n|$)/gm, (_, key: string, text: string) => {
+		if (key === "accTitle") accTitle = text.trim() || null;
+		else accDescr = text.trim() || null;
+		return "";
+	});
+	return { title, accTitle, accDescr: accDescr || null, body };
+}
+
+/** The source as beautiful-mermaid reads it. */
 export function stripFrontMatter(code: string): string {
-	return code.replace(/^\s*---\r?\n[\s\S]*?\r?\n---[ \t]*(\r?\n|$)/, "");
+	return parseMeta(code).body;
 }
 
 /** Validate the source and say which diagram type it is, without rendering. */
@@ -191,11 +246,12 @@ function withGlobal<T>(fn: () => T): T {
 export function renderDiagram(code: string, options: RenderOptions = {}): RenderedDiagram | DiagramError {
 	const checked = checkSource(code);
 	if (!checked.ok) return checked;
+	const meta = parseMeta(code);
 	let raw: string;
 	try {
 		// Colours are replaced by CSS variables in makeInlineable(); transparent
 		// keeps the page background behind the diagram.
-		raw = withGlobal(() => renderMermaidSVG(stripFrontMatter(code), { transparent: true }));
+		raw = withGlobal(() => renderMermaidSVG(meta.body, { transparent: true }));
 	} catch (error) {
 		return { ok: false, error: "INVALID_DIAGRAM", message: errorMessage(error) };
 	}
@@ -204,7 +260,16 @@ export function renderDiagram(code: string, options: RenderOptions = {}): Render
 	if (UNSAFE.test(skeleton(svg))) {
 		return { ok: false, error: "UNSAFE_OUTPUT", message: "The rendered SVG contained markup that is not allowed" };
 	}
-	return { ok: true, svg, width, height, diagramType: checked.diagramType };
+	return {
+		ok: true,
+		svg,
+		width,
+		height,
+		diagramType: checked.diagramType,
+		title: meta.title,
+		accTitle: meta.accTitle,
+		accDescr: meta.accDescr,
+	};
 }
 
 const ENTITIES: Record<string, string> = { "&lt;": "<", "&gt;": ">", "&quot;": '"', "&#39;": "'", "&apos;": "'", "&amp;": "&" };

@@ -6,14 +6,14 @@
 | --- | --- |
 | [`@mosugi/emdash-plugin-external-media`](./packages/external-media) | Import images from allowed URLs (e.g. Canva exports) into the media library or put them into entries (fields, body blocks, in-place replacement), as MCP tools. |
 | [`@mosugi/emdash-plugin-og-image`](./packages/og-image) | Default Open Graph image (title and site name) for entries without one, rendered on Workers. |
-| [`@mosugi/emdash-plugin-mermaid`](./packages/mermaid) | Mermaid diagram block, rendered on the server as inline SVG in the site's colours, and MCP tools to check and place diagrams. |
+| [`@mosugi/emdash-plugin-mermaid`](./packages/mermaid) | Draws `mermaid` code blocks as diagrams (like Notion): inline SVG rendered on the server in the site's colours, and MCP tools to check and place diagrams. |
 
 ## Claude skills
 
 | Skill | Description |
 | --- | --- |
 | [`canva-image-to-emdash`](./claude-plugins/canva-image-to-emdash) | Make images in Canva (AI-generated body images, featured images from a brand template) and put them into entries, using Claude's Canva connector, the site's MCP server and `external-media`. |
-| [`mermaid-diagram-to-emdash`](./claude-plugins/mermaid-diagram-to-emdash) | Find what in an article is clearer as a diagram, write it in Mermaid, check it and insert it as a diagram block, using the site's MCP server and `mermaid`. |
+| [`mermaid-diagram-to-emdash`](./claude-plugins/mermaid-diagram-to-emdash) | Find what in an article is clearer as a diagram, write it in Mermaid, check it and insert it as a `mermaid` code block, using the site's MCP server and `mermaid`. |
 
 Install in Claude Code with `/plugin marketplace add mosugi/emdash-plugins`, then
 `/plugin install <skill>@emdash-plugins` (e.g. `canva-image-to-emdash`). Skills are not npm
