@@ -23,6 +23,7 @@ export default defineConfig({
         externalMediaPlugin(),
         // or: externalMediaPlugin({
         //   allowedHosts: ["export-download.canva.com", "*.example.com"],
+        //   folder: "Canva", // media folder for new images (default "外部メディア"; false = Main library)
         //   collections: ["posts"], // where the editor panel shows (default: every collection)
         // })
       ],
@@ -31,9 +32,10 @@ export default defineConfig({
 });
 ```
 
-In-place replacement calls EmDash's REST API through a self service binding
-named `SELF`, so add it to `wrangler.jsonc` (without it, replacements are
-added as new media instead):
+In-place replacement and filing new images in a media folder call EmDash's
+REST API through a self service binding named `SELF`, so add it to
+`wrangler.jsonc` (without it, replacements are added as new media instead and
+new images stay in the Main library, with a warning in the tool result):
 
 ```jsonc
 "services": [{ "binding": "SELF", "service": "<your-worker-name>" }]
@@ -55,12 +57,15 @@ added as new media instead):
 - With `overwrite`, a file of the same type (PNG, JPEG or WebP) replaces the media in place, keeping its id (`mode: "replaced"`). This cannot be undone, and every page using it, published ones included, shows the new image at once. The copies of the media metadata stored in entries are refreshed.
 - A file of another type, or a site without the `SELF` binding, is added as new media and only this entry is pointed at it (`mode: "swapped"`; the old media stays in the library).
 
+New images are filed in the media folder set by `folder` (default `外部メディア`, created when missing) instead of the Main library. Results include `folderId` and `folder`, or a `warnings` entry when the image stayed in the Main library. Filing runs with the caller's permissions: creating the folder and moving an image the plugin uploaded need `media:edit_any` (editors and admins), so for authors the image stays in the Main library with a warning.
+
 Downloads are limited to 8 MiB and PNG, JPEG, WebP, GIF and AVIF.
 
 ## Admin
 
-- **外部メディア page**: images with a recorded source, with a link to open the source (e.g. the Canva design) and the entries using each.
-- **外部メディア editor panel**: the images in the entry being edited and their sources. Set `collections` to limit where it shows.
+- **外部メディア editor panel**: the images in the entry being edited, each with a link to open its source (e.g. the Canva design). Set `collections` to limit where it shows.
+
+The separate 外部メディア admin page was removed in 2.1.0. EmDash (as of 1.7) has no plugin extension point in the media library's detail dialog, so sources cannot be shown there yet.
 
 ## Using it with Claude and Canva
 

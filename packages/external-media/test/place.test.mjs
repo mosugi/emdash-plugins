@@ -80,3 +80,44 @@ console.log("place: ok");
   assert.ok(calls.includes("PUT /_emdash/api/media/OLD/replace"));
   console.log("place in place: ok");
 }
+{
+  // New images are filed in the folder, created when missing.
+  const calls = [];
+  const self = { fetch: async (req) => { const u = new URL(req.url); calls.push(`${req.method} ${u.pathname}`);
+    if (req.method === "GET" && u.pathname.endsWith("/folders")) return Response.json({ success: true, data: { items: [{ id: "F0", name: "外部メディア (old)" }] } });
+    if (req.method === "POST") { assert.deepEqual(await req.json(), { name: "Canva" }); return Response.json({ success: true, data: { item: { id: "F1", name: "Canva" } } }, { status: 201 }); }
+    if (req.method === "PUT") { assert.deepEqual(await req.json(), { folderId: "F1" }); return Response.json({ success: true, data: { item: {} } }); }
+    return new Response("no", { status: 404 }); } };
+  const p3 = createPlugin({ folder: "Canva" }, { selfFetcher: self });
+  const t = makeCtx({ url }, { entryData: {}, fields: one });
+  const r = await p3.routes["import-from-url"].handler(t.ctx);
+  assert.equal(r.ok, true); assert.equal(r.folderId, "F1"); assert.equal(r.folder, "Canva"); assert.equal(r.warnings, undefined);
+  assert.deepEqual(calls, ["GET /_emdash/api/media/folders", "POST /_emdash/api/media/folders", "PUT /_emdash/api/media/M1"]);
+  // Existing folder is reused.
+  const reuse = { fetch: async (req) => req.method === "GET"
+    ? Response.json({ success: true, data: { items: [{ id: "F9", name: "外部メディア" }] } })
+    : Response.json({ success: true, data: { item: {} } }) };
+  const r2 = await createPlugin({}, { selfFetcher: reuse }).routes["import-from-url"].handler(makeCtx({ url }, { entryData: {}, fields: one }).ctx);
+  assert.equal(r2.folderId, "F9"); assert.equal(r2.folder, "外部メディア");
+  // Without SELF the image stays in the Main library with a warning; placement still succeeds.
+  const t4 = makeCtx({ url, collection: "articles", id: "E1" }, { entryData: {}, fields: one });
+  const r4 = await createPlugin({}, { selfFetcher: null }).routes["place-image"].handler(t4.ctx);
+  assert.equal(r4.mode, "added"); assert.equal(r4.folderId, undefined); assert.ok(r4.warnings[0].includes("Main library"));
+  // folder: false keeps the Main library silently.
+  const r5 = await createPlugin({ folder: false }, { selfFetcher: null }).routes["import-from-url"].handler(makeCtx({ url }, { entryData: {}, fields: one }).ctx);
+  assert.equal(r5.warnings, undefined);
+  // No admin page any more; the editor panel stays.
+  assert.equal(p3.admin.pages?.length ?? 0, 0); assert.equal(p3.routes.admin, undefined); assert.equal(p3.admin.editorPanels.length, 1);
+  console.log("folder: ok");
+}
+{
+  // A create conflict (another request made the folder first) reuses that folder.
+  let lists = 0;
+  const self = { fetch: async (req) => {
+    if (req.method === "GET") return Response.json({ success: true, data: { items: lists++ ? [{ id: "F7", name: "外部メディア" }] : [] } });
+    if (req.method === "POST") return Response.json({ success: false, error: { code: "CONFLICT", message: "exists" } }, { status: 409 });
+    return Response.json({ success: true, data: { item: {} } }); } };
+  const r = await createPlugin({}, { selfFetcher: self }).routes["import-from-url"].handler(makeCtx({ url }, { entryData: {}, fields: one }).ctx);
+  assert.equal(r.folderId, "F7"); assert.equal(r.warnings, undefined);
+  console.log("folder conflict: ok");
+}

@@ -18,10 +18,14 @@
  *   is kept in this plugin's storage, keyed by media id, so it never appears
  *   in the editor or on the site.
  *
- * In-place replacement uses EmDash's public REST endpoints with the caller's
- * own credentials, reached through the Worker's self service binding `SELF`
- * (wrangler.jsonc of the site): `PUT /_emdash/api/media/{id}/replace` and, to find the
- * entries using a media item, `GET /_emdash/api/media/{id}/usage`.
+ * New images are filed in a media folder (`folder` option, default "外部メディア")
+ * instead of the Main library.
+ *
+ * In-place replacement and filing use EmDash's public REST endpoints with the
+ * caller's own credentials, reached through the Worker's self service binding
+ * `SELF` (wrangler.jsonc of the site): `PUT /_emdash/api/media/{id}/replace`,
+ * `GET /_emdash/api/media/{id}/usage` to find the entries using a media item,
+ * `GET|POST /_emdash/api/media/folders` and `PUT /_emdash/api/media/{id}`.
  *
  * Only hosts listed in `allowedHosts` can be downloaded from. Downloads are
  * limited to 8 MiB and to the image types below.
@@ -44,6 +48,9 @@ const ENTRYPOINT: string = pkg.name;
 
 /** Hosts the plugin may download from unless the site overrides them. */
 export const DEFAULT_ALLOWED_HOSTS = ["export-download.canva.com"];
+
+/** Media folder new images are filed in unless the site overrides it. */
+export const DEFAULT_FOLDER = "外部メディア";
 
 /** Plugin KV prefix for image sources, keyed by media id. */
 const SOURCE_KEY = "source:";
@@ -151,6 +158,10 @@ const mediaFields = {
 	width: z.number().nullable().optional(),
 	height: z.number().nullable().optional(),
 	source: z.string().nullable().optional(),
+	/** Media folder the new image was filed in; absent when it stayed in the Main library. */
+	folderId: z.string().optional(),
+	folder: z.string().optional(),
+	warnings: z.array(z.string()).optional(),
 };
 
 const errorFields = {
@@ -181,7 +192,6 @@ const placeOutput = z.object({
 	usageLookup: z.enum(["index", "scan"]).optional(),
 	copiesUpdated: z.array(entryRef).optional(),
 	copiesSkippedPublished: z.array(entryRef).optional(),
-	warnings: z.array(z.string()).optional(),
 });
 
 const sourceOutput = z.object({ ...errorFields, mediaId: z.string().optional(), source: z.string().nullable().optional() });
@@ -220,11 +230,16 @@ interface ImportedImage {
 	caption: string | null;
 	blurhash: string | null;
 	dominantColor: string | null;
+	folderId?: string;
+	folder?: string;
+	warnings: string[];
 }
 
 export interface ExternalMediaOptions {
 	/** Hosts images may be downloaded from. `*.example.com` matches subdomains. Defaults to `DEFAULT_ALLOWED_HOSTS`. */
 	allowedHosts?: string[];
+	/** Media folder new images are filed in, created when missing. `false` keeps them in the Main library. Defaults to `DEFAULT_FOLDER`. */
+	folder?: string | false;
 	/** Collections whose editor shows the "外部メディア" panel. Defaults to every collection. */
 	collections?: string[];
 }
@@ -320,11 +335,84 @@ async function download(ctx: PluginContext, rawUrl: string, allowedHosts: string
 	return { ok: true, bytes, mimeType, ext, url };
 }
 
+/** Where new media goes: a folder name (null for the Main library) and the binding used to file it. */
+interface Filing {
+	folder: string | null;
+	self: Fetcher | null;
+}
+
+type ApiBody<T> = { success?: boolean; data?: T; error?: { code?: string; message?: string } } | null;
+
+/** The id of the media folder named `name`, created when there is none. */
+async function folderId(ctx: RouteContext, self: Fetcher, headers: Headers, name: string): Promise<string> {
+	const findFolder = async (): Promise<string | undefined> => {
+		const list = new URL("/_emdash/api/media/folders", ctx.request.url);
+		list.searchParams.set("q", name);
+		list.searchParams.set("limit", String(PAGE));
+		const listed = await self.fetch(new Request(list, { headers }));
+		const found = (await listed.json().catch(() => null)) as ApiBody<{ items?: Array<{ id: string; name: string }> }>;
+		if (!listed.ok || !found?.success) throw new Error(found?.error?.message ?? `folder list returned HTTP ${listed.status}`);
+		return found.data?.items?.find((f) => f.name === name)?.id;
+	};
+	const existing = await findFolder();
+	if (existing) return existing;
+
+	const createHeaders = new Headers(headers);
+	createHeaders.set("Content-Type", "application/json");
+	const created = await self.fetch(
+		new Request(new URL("/_emdash/api/media/folders", ctx.request.url), {
+			method: "POST",
+			headers: createHeaders,
+			body: JSON.stringify({ name }),
+		}),
+	);
+	const body = (await created.json().catch(() => null)) as ApiBody<{ item?: { id: string } }>;
+	// Another request created it first (folder names are unique): use that one.
+	if (body?.error?.code === "CONFLICT") {
+		const raced = await findFolder();
+		if (raced) return raced;
+	}
+	if (!created.ok || !body?.data?.item?.id) throw new Error(body?.error?.message ?? `folder create returned HTTP ${created.status}`);
+	return body.data.item.id;
+}
+
+/** Move a media item into the folder named `name`. Returns the folder id, or a reason it stayed in the Main library. */
+async function fileInFolder(
+	ctx: RouteContext,
+	filing: Filing,
+	mediaId: string,
+): Promise<{ ok: true; folderId: string } | { ok: false; warning: string } | null> {
+	if (!filing.folder) return null;
+	const headers = callerAuthHeaders(ctx.request);
+	const keep = `kept in the Main library instead of folder "${filing.folder}"`;
+	if (!filing.self) return { ok: false, warning: `${keep}: the SELF service binding is not configured` };
+	if (!headers) return { ok: false, warning: `${keep}: the request carries no credentials to forward` };
+	try {
+		const id = await folderId(ctx, filing.self, headers, filing.folder);
+		const putHeaders = new Headers(headers);
+		putHeaders.set("Content-Type", "application/json");
+		const moved = await filing.self.fetch(
+			new Request(new URL(`/_emdash/api/media/${encodeURIComponent(mediaId)}`, ctx.request.url), {
+				method: "PUT",
+				headers: putHeaders,
+				body: JSON.stringify({ folderId: id }),
+			}),
+		);
+		const body = (await moved.json().catch(() => null)) as ApiBody<unknown>;
+		if (!moved.ok || !body?.success) throw new Error(body?.error?.message ?? `media update returned HTTP ${moved.status}`);
+		return { ok: true, folderId: id };
+	} catch (error) {
+		ctx.log.warn("external-media could not file image", { mediaId });
+		return { ok: false, warning: `${keep}: ${error instanceof Error ? error.message : "filing failed"}` };
+	}
+}
+
 /** Register downloaded bytes as a new media item. */
 async function addMedia(
-	ctx: PluginContext,
+	ctx: RouteContext,
 	file: Downloaded,
 	input: z.infer<typeof importInput>,
+	filing: Filing,
 ): Promise<ImportedImage | Failure> {
 	if (!ctx.media?.upload) return fail("MEDIA_UNAVAILABLE", "Media upload is not available on this site");
 	const filename = resolveFilename(input.filename, file.url, file.ext);
@@ -332,10 +420,13 @@ async function addMedia(
 
 	await applyMetadata(ctx, uploaded.mediaId, input);
 	await setSource(ctx, uploaded.mediaId, input.source);
+	const filed = await fileInFolder(ctx, filing, uploaded.mediaId);
 
 	const item = await ctx.media.get(uploaded.mediaId);
 	ctx.log.info("external-media added image", { mediaId: uploaded.mediaId, size: file.bytes.byteLength });
 	return {
+		...(filed?.ok ? { folderId: filed.folderId, folder: filing.folder! } : {}),
+		warnings: filed && !filed.ok ? [filed.warning] : [],
 		ok: true,
 		mediaId: uploaded.mediaId,
 		storageKey: uploaded.storageKey,
@@ -362,6 +453,8 @@ function mediaSummary(image: ImportedImage) {
 		size: image.size,
 		width: image.width,
 		height: image.height,
+		...(image.folderId ? { folderId: image.folderId, folder: image.folder } : {}),
+		...(image.warnings.length ? { warnings: image.warnings } : {}),
 	};
 }
 
@@ -716,9 +809,9 @@ async function syncEntries(ctx: RouteContext, refs: EntryRef[], media: MediaItem
 
 
 // ---------------------------------------------------------------------------
-// Admin UI: a "外部メディア" panel in the entry editor's settings sidebar and a
-// "外部メディア" admin page. Both list images with where they came from and a
-// link to edit the original (e.g. the Canva design) in a new tab.
+// Admin UI: a "外部メディア" panel in the entry editor's settings sidebar that
+// lists the entry's images with where they came from and a link to edit the
+// original (e.g. the Canva design) in a new tab.
 // ---------------------------------------------------------------------------
 
 type Block = Record<string, unknown>;
@@ -797,43 +890,13 @@ async function editorPanelBlocks(ctx: RouteContext): Promise<Block[]> {
 	return blocks;
 }
 
-async function adminPageBlocks(ctx: RouteContext): Promise<Block[]> {
-	const entries = await ctx.kv.list(SOURCE_KEY);
-	const blocks: Block[] = [
-		{ type: "header", text: "外部メディア" },
-		{ type: "context", text: "出どころを記録した画像の一覧です。ソースを開いて編集できます。" },
-	];
-	if (!entries.length) {
-		blocks.push({ type: "context", text: "出どころを記録した画像はまだありません。" });
-		return blocks;
-	}
-	const self = await selfBinding();
-	const headers = callerAuthHeaders(ctx.request);
-	for (const { key } of entries.slice(0, 100)) {
-		const mediaId = key.slice(SOURCE_KEY.length);
-		const media = await ctx.media?.get(mediaId);
-		blocks.push({ type: "divider" });
-		blocks.push(...(await imageBlocks(ctx, mediaId, media?.filename ?? mediaId)));
-		const used = self && headers ? await usageFromIndex(ctx, self, headers, mediaId).catch(() => null) : null;
-		if (used?.length) {
-			blocks.push({
-				type: "actions",
-				elements: used.slice(0, 5).map((ref) => ({
-					type: "link",
-					label: `使用中: ${ref.collection}`,
-					target: { kind: "content", collection: ref.collection, id: ref.id },
-					appearance: "inline",
-				})),
-			});
-		} else if (used) {
-			blocks.push({ type: "context", text: "使用されていません" });
-		}
-	}
-	return blocks;
-}
-
 export function createPlugin(options: MediaImportOptions = {}, deps: { selfFetcher?: Fetcher } = {}) {
 	const allowedHosts = options.allowedHosts?.length ? options.allowedHosts : DEFAULT_ALLOWED_HOSTS;
+	const folder = options.folder === false ? null : options.folder?.trim() || DEFAULT_FOLDER;
+	const filing = async (): Promise<Filing> => ({
+		folder,
+		self: folder ? (deps.selfFetcher !== undefined ? deps.selfFetcher : await selfBinding()) : null,
+	});
 
 	return definePlugin({
 		id: PLUGIN_ID,
@@ -848,18 +911,11 @@ export function createPlugin(options: MediaImportOptions = {}, deps: { selfFetch
 		],
 		allowedHosts,
 		admin: {
-			pages: [{ path: "/media", label: "外部メディア", icon: "image" }],
 			editorPanels: [
 				{ id: "media", title: "外部メディア", route: "editor-panel", ...(options.collections ? { collections: options.collections } : {}) },
 			],
 		},
 		routes: {
-			admin: {
-				methods: ["POST"],
-				request: { body: "json" },
-				permission: "content:read",
-				handler: async (ctx) => ({ blocks: await adminPageBlocks(ctx) }),
-			},
 			"editor-panel": {
 				methods: ["POST"],
 				request: { body: "json" },
@@ -875,7 +931,7 @@ export function createPlugin(options: MediaImportOptions = {}, deps: { selfFetch
 					if (!parsed.success) return fail("INVALID_INPUT", parsed.error.issues[0]?.message ?? "Invalid input");
 					const file = await download(ctx, parsed.data.url, allowedHosts);
 					if (!file.ok) return file;
-					const image = await addMedia(ctx, file, parsed.data);
+					const image = await addMedia(ctx, file, parsed.data, await filing());
 					if (!image.ok) return image;
 					return { ok: true, ...mediaSummary(image), source: parsed.data.source ?? null };
 				},
@@ -917,7 +973,7 @@ export function createPlugin(options: MediaImportOptions = {}, deps: { selfFetch
 						}
 						const file = await download(ctx, input.url, allowedHosts);
 						if (!file.ok) return file;
-						const image = await addMedia(ctx, file, input);
+						const image = await addMedia(ctx, file, input, await filing());
 						if (!image.ok) return image;
 						const blockKey = newBlockKey();
 						blocks.splice(at, 0, imageBlockValue({ _key: blockKey }, image));
@@ -1013,11 +1069,12 @@ export function createPlugin(options: MediaImportOptions = {}, deps: { selfFetch
 						}
 
 						// Not replaceable in place: add the file as new media and point this entry at it.
-						const image = await addMedia(ctx, file, input);
+						const image = await addMedia(ctx, file, input, await filing());
 						if (!image.ok) return image;
 						const updated = await setOnEntry(image);
 						warnings.push(
 							`added as new media because ${swapReason}; only this entry now uses it, and ${existing.id} stays in the media library for other entries that use it`,
+							...image.warnings,
 						);
 						return {
 							ok: true,
@@ -1035,8 +1092,9 @@ export function createPlugin(options: MediaImportOptions = {}, deps: { selfFetch
 
 					// Nothing to replace: add the image and set it on the entry.
 					if (mediaId) warnings.push(`current media ${mediaId} no longer exists; added a new image`);
-					const image = await addMedia(ctx, file, input);
+					const image = await addMedia(ctx, file, input, await filing());
 					if (!image.ok) return image;
+					warnings.push(...image.warnings);
 					const updated = await setOnEntry(image);
 					return {
 						ok: true,
@@ -1096,7 +1154,7 @@ export function createPlugin(options: MediaImportOptions = {}, deps: { selfFetch
 			tools: {
 				Import_From_Url: {
 					description:
-						"Download an image from an allowed HTTPS URL (e.g. a Canva export download URL) and add it to the media library without changing any content. Pass source (a URL such as the Canva design's edit URL) to record where it came from. To put an image into an entry, use external-media__Place_From_Url instead.",
+						"Download an image from an allowed HTTPS URL (e.g. a Canva export download URL) and add it to the media library (filed in the site's external media folder, not the Main library) without changing any content. Pass source (a URL such as the Canva design's edit URL) to record where it came from. To put an image into an entry, use external-media__Place_From_Url instead.",
 					route: "import-from-url",
 					input: importInput,
 					output: importOutput,
@@ -1120,7 +1178,7 @@ export function createPlugin(options: MediaImportOptions = {}, deps: { selfFetch
 				},
 				Source_Set: {
 					description:
-						"Record or clear the URL an image came from (e.g. the Canva design's edit URL https://www.canva.com/design/<designId>/edit). Usually not needed: Import_From_Url and Place_From_Url record source themselves. Use it for images added without one. Stored with the media in this plugin, never shown in the editor or on the site; the admin shows it as a 'ソースを開く' link.",
+						"Record or clear the URL an image came from (e.g. the Canva design's edit URL https://www.canva.com/design/<designId>/edit). Usually not needed: Import_From_Url and Place_From_Url record source themselves. Use it for images added without one. Stored with the media in this plugin, never shown on the site; the entry editor's 外部メディア panel shows it as a 'ソースを開く' link.",
 					route: "source-set",
 					input: sourceSetInput,
 					output: sourceOutput,
