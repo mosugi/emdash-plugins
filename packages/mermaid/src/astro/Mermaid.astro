@@ -1,0 +1,70 @@
+---
+/**
+ * Renders a code block. Language `mermaid`: an inline SVG drawn at request
+ * time, coloured by the site's CSS custom properties (see the package
+ * README), so it follows light and dark themes without client-side
+ * JavaScript. Any other language: EmDash's own Code component, unchanged.
+ *
+ * The caption is the front matter `title`; the accessible name and
+ * description are `accTitle` / `accDescr`. If the source does not render, the
+ * block falls back to a plain code block, so the page still carries it.
+ */
+import { Code } from "emdash/ui";
+import { hash, renderDiagramCached } from "../render.ts";
+
+interface Props {
+	node: { _type: "code"; _key: string; code: string; language?: string; filename?: string };
+}
+
+const { node } = Astro.props;
+const code = typeof node?.code === "string" ? node.code : "";
+const isMermaid = node?.language?.trim().toLowerCase() === "mermaid" && code.trim() !== "";
+// Unique per block, so the same diagram twice on a page keeps distinct ids.
+const idPrefix = `mermaid-${(node?._key ?? "").replace(/[^\w-]/g, "") || "x"}-${hash(code)}`;
+const result = isMermaid ? renderDiagramCached(code, { idPrefix }) : null;
+const diagram = result?.ok ? result : null;
+
+const escapeAttr = (value: string) => value.replace(/&/g, "&amp;").replace(/"/g, "&quot;").replace(/</g, "&lt;");
+let svg: string | null = null;
+if (diagram) {
+	const label = diagram.accTitle || diagram.title || diagram.accDescr || "図";
+	// The description goes into the SVG as <desc>, which aria-describedby can reference.
+	const descId = `${idPrefix}-desc`;
+	const desc = diagram.accDescr && diagram.accDescr !== label ? diagram.accDescr : null;
+	svg = diagram.svg.replace(
+		/^<svg([^>]*)>/,
+		(_, attrs: string) =>
+			`<svg${attrs} role="img" aria-label="${escapeAttr(label)}"${desc ? ` aria-describedby="${descId}"` : ""}>` +
+			(desc ? `<desc id="${descId}">${escapeAttr(desc).replace(/>/g, "&gt;")}</desc>` : ""),
+	);
+}
+---
+
+{
+	!isMermaid ? (
+		<Code node={node} />
+	) : svg ? (
+		<figure class="emdash-mermaid" data-diagram-type={diagram?.diagramType}>
+			<div class="emdash-mermaid__canvas" set:html={svg} />
+			{diagram?.title && <figcaption>{diagram.title}</figcaption>}
+		</figure>
+	) : (
+		<Code node={node} />
+	)
+}
+
+<style>
+	.emdash-mermaid {
+		margin-inline: 0;
+	}
+	.emdash-mermaid__canvas {
+		display: flex;
+		justify-content: center;
+		overflow-x: auto;
+	}
+	.emdash-mermaid__canvas :global(svg) {
+		display: block;
+		max-width: 100%;
+		height: auto;
+	}
+</style>
