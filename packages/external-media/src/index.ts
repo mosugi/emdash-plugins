@@ -134,7 +134,7 @@ const uploadUrlInput = z.object({
 		.string()
 		.min(1)
 		.max(200)
-		.regex(/\.[A-Za-z0-9]+$/, "Include the extension, e.g. 'diagram.png'")
+		.regex(/[^.\s]\.[A-Za-z0-9]+$/, "Give a name with an extension, e.g. 'diagram.png'")
 		.describe("Filename with extension, e.g. 'network-diagram.png'. The extension is set to match contentType."),
 	contentType: z.enum(["image/png", "image/jpeg", "image/webp"]).describe("Type of the file: image/png, image/jpeg or image/webp."),
 	size: z
@@ -556,6 +556,15 @@ interface ImageSource {
 	toMedia(input: MediaInput, filing: Filing): Promise<ImportedImage | Failure>;
 	/** The bytes, to replace another media item's file in place. */
 	read(): Promise<ImageBytes | Failure>;
+	/**
+	 * Called right before the first write that makes anything use this image
+	 * (an entry update or an in-place replacement). After it the image counts
+	 * as used even if a later step fails. A failure here stops the call before
+	 * that write.
+	 */
+	commit(): Promise<Failure | null>;
+	/** Undo `commit` when the write it guarded is known not to have happened. */
+	rollback(): Promise<void>;
 	/** The bytes replaced another media item in place; drop anything kept only for this call. */
 	consumedByReplace(): Promise<void>;
 }
@@ -566,6 +575,8 @@ function downloadedSource(ctx: RouteContext, file: Downloaded, filename: string 
 		size: file.bytes.byteLength,
 		toMedia: (input, filing) => addMedia(ctx, file, { ...input, filename }, filing),
 		read: async () => ({ ok: true, bytes: file.bytes, mimeType: file.mimeType, ext: file.ext }),
+		commit: async () => null,
+		rollback: async () => {},
 		consumedByReplace: async () => {},
 	};
 }
@@ -1016,42 +1027,72 @@ async function moveUpload(
 	return result.applied ? result.revision : null;
 }
 
-/** Delete an upload's file if it never got placed, then its record. */
-async function discardUpload(ctx: PluginContext, uploadId: string, record: UploadRecord): Promise<void> {
-	if (record.mediaId && record.status !== "used") {
+/**
+ * Whether any entry uses a media item, from the media usage index when it is
+ * complete, else by scanning entries and drafts.
+ */
+async function mediaInUse(ctx: RouteContext, mediaId: string, selfFetcher: Fetcher | null | undefined): Promise<boolean> {
+	const self = selfFetcher ?? (await selfBinding());
+	const headers = callerAuthHeaders(ctx.request);
+	const indexed = self && headers ? await usageFromIndex(ctx, self, headers, mediaId) : null;
+	const refs = indexed ?? (await usageFromScan(ctx, mediaId));
+	return refs.length > 0;
+}
+
+/**
+ * Delete an expired upload's record, and its file if nothing uses it. A file
+ * that was never placed through the tools may still have been picked by hand
+ * in the admin, or placed by a call that failed before marking the upload
+ * used, so it is kept when any entry uses it. Returns false to keep the record
+ * for a later sweep.
+ */
+async function discardUpload(
+	ctx: RouteContext,
+	uploadId: string,
+	record: UploadRecord,
+	selfFetcher: Fetcher | null | undefined,
+): Promise<boolean> {
+	if (record.mediaId && record.status !== "used" && (await ctx.media?.get(record.mediaId))) {
+		if (!ctx.media?.delete) {
+			ctx.log.warn("external-media cannot delete an expired upload: media delete is not available", { uploadId, mediaId: record.mediaId });
+			return false;
+		}
 		try {
-			await ctx.media?.delete?.(record.mediaId);
+			if (!(await mediaInUse(ctx, record.mediaId, selfFetcher))) await ctx.media.delete(record.mediaId);
 		} catch {
 			ctx.log.warn("external-media could not delete an expired upload", { uploadId, mediaId: record.mediaId });
-			return; // keep the record so a later sweep tries again
+			return false;
 		}
 	}
 	await ctx.kv.delete(`${UPLOAD_KEY}${uploadId}`);
+	return true;
 }
 
-/** Remove expired uploads: their files (if never placed) and their records. */
-async function sweepUploads(ctx: PluginContext, now = Date.now()): Promise<number> {
+/** Remove expired uploads: their records, and their files when never placed and unused. */
+async function sweepUploads(ctx: RouteContext, selfFetcher: Fetcher | null | undefined, now = Date.now()): Promise<number> {
+	let handled = 0;
 	let removed = 0;
 	for (const { key, value } of await ctx.kv.list(UPLOAD_KEY)) {
-		if (removed >= SWEEP_LIMIT) break;
+		if (handled >= SWEEP_LIMIT) break;
 		const uploadId = key.slice(UPLOAD_KEY.length);
 		if (!isUploadRecord(value)) {
 			await ctx.kv.delete(key);
+			handled += 1;
 			removed += 1;
 			continue;
 		}
 		// A claimed upload is being placed right now; give it the URL lifetime again before treating it as abandoned.
 		const grace = value.status === "claimed" ? UPLOAD_URL_TTL_MS : 0;
 		if (Date.parse(value.expiresAt) + grace > now) continue;
-		await discardUpload(ctx, uploadId, value);
-		removed += 1;
+		handled += 1;
+		if (await discardUpload(ctx, uploadId, value, selfFetcher)) removed += 1;
 	}
 	return removed;
 }
 
-async function sweepQuietly(ctx: PluginContext): Promise<void> {
+async function sweepQuietly(ctx: RouteContext, selfFetcher: Fetcher | null | undefined): Promise<void> {
 	try {
-		await sweepUploads(ctx);
+		await sweepUploads(ctx, selfFetcher);
 	} catch {
 		ctx.log.warn("external-media could not sweep expired uploads");
 	}
@@ -1071,11 +1112,11 @@ function siteOrigin(ctx: RouteContext): string {
 }
 
 /** Issue an upload for the calling user. */
-async function issueUpload(ctx: RouteContext, input: z.infer<typeof uploadUrlInput>) {
+async function issueUpload(ctx: RouteContext, input: z.infer<typeof uploadUrlInput>, selfFetcher: Fetcher | null | undefined) {
 	const userId = ctx.user?.id;
 	if (!userId) return fail("NO_USER", "Upload_Url needs a signed-in user; this token is not bound to one");
 	if (!ctx.media?.upload) return fail("MEDIA_UNAVAILABLE", "Media upload is not available on this site");
-	await sweepQuietly(ctx);
+	await sweepQuietly(ctx, selfFetcher);
 
 	const uploadId = randomToken(16);
 	const token = randomToken(32);
@@ -1139,7 +1180,11 @@ async function receiveUpload(ctx: RouteContext) {
 	if (receiving === null) reject("UPLOAD_URL_USED", "This upload URL has already been used", 409);
 
 	const failWith = async (code: string, message: string, status: number): Promise<never> => {
-		await ctx.kv.set(key, { ...record, status: "rejected" });
+		try {
+			await ctx.kv.set(key, { ...record, status: "rejected" });
+		} catch {
+			ctx.log.warn("external-media could not mark an upload rejected", { uploadId });
+		}
 		reject(code, `${message}. The URL is now spent; call Upload_Url again`, status);
 	};
 
@@ -1160,13 +1205,34 @@ async function receiveUpload(ctx: RouteContext) {
 
 	// Stored exactly as received: no re-encoding, so metadata chunks (e.g. draw.io's) survive.
 	const bytes = body!.buffer.slice(body!.byteOffset, body!.byteOffset + body!.byteLength) as ArrayBuffer;
-	const uploaded = await ctx.media.upload(record.filename, record.contentType, bytes);
-	await ctx.kv.set(key, { ...record, status: "uploaded", mediaId: uploaded.mediaId, storageKey: uploaded.storageKey, url: uploaded.url });
+	let uploaded: { mediaId: string; storageKey: string; url: string };
+	try {
+		uploaded = await ctx.media.upload(record.filename, record.contentType, bytes);
+	} catch {
+		ctx.log.warn("external-media could not store an upload", { uploadId });
+		return await failWith("STORAGE_FAILED", "The file could not be stored", 500);
+	}
+	try {
+		await ctx.kv.set(key, { ...record, status: "uploaded", mediaId: uploaded.mediaId, storageKey: uploaded.storageKey, url: uploaded.url });
+	} catch {
+		// Without the record nothing could place or clean up this file, so take it back out.
+		try {
+			await ctx.media.delete?.(uploaded.mediaId);
+		} catch {
+			ctx.log.warn("external-media could not remove an unrecorded upload", { uploadId, mediaId: uploaded.mediaId });
+		}
+		return await failWith("STORAGE_FAILED", "The upload could not be recorded", 500);
+	}
 	ctx.log.info("external-media received upload", { uploadId, mediaId: uploaded.mediaId, size: body!.byteLength });
 	return { ok: true, uploadId, status: "uploaded", size: body!.byteLength, mimeType: record.contentType };
 }
 
-/** An upload claimed for one Place or Import call. Call `finish` on success, `release` otherwise. */
+/**
+ * An upload claimed for one Place or Import call. `source.commit()` marks it
+ * used right before the first write that uses it. Call `finish` on success and
+ * `release` otherwise; `release` hands the upload back only if it was never
+ * committed, so a partly applied call cannot be repeated with it.
+ */
 interface ClaimedUpload {
 	source: ImageSource;
 	finish(): Promise<void>;
@@ -1198,14 +1264,26 @@ async function claimUpload(ctx: RouteContext, uploadId: string): Promise<Claimed
 			return fail("UPLOAD_USED", `Upload ${uploadId} has already been used`);
 	}
 	if (!record.mediaId || !record.storageKey || !record.url) return fail("UPLOAD_NOT_FOUND", `Upload ${uploadId} has no file`);
-	if (!(await ctx.media?.get(record.mediaId))) return fail("UPLOAD_NOT_FOUND", `The file of upload ${uploadId} is no longer in the media library`);
+	if (!ctx.media) return fail("MEDIA_UNAVAILABLE", "Media access is not available on this site");
+	if (!(await ctx.media.get(record.mediaId))) return fail("UPLOAD_NOT_FOUND", `The file of upload ${uploadId} is no longer in the media library`);
 
 	const claimed = await moveUpload(ctx, uploadId, stored.revision, record, { status: "claimed" });
 	if (claimed === null) return fail("UPLOAD_IN_USE", `Upload ${uploadId} is being used by another call`);
 
 	const mediaId = record.mediaId;
 	const upload = { mediaId, storageKey: record.storageKey, url: record.url, filename: record.filename, mimeType: record.contentType, size: record.size };
+	const claimedRecord: UploadRecord = { ...record, status: "claimed" };
+	let revision = claimed;
+	let committed = false;
 	let replaced = false;
+	const commit = async (): Promise<Failure | null> => {
+		if (committed) return null;
+		const used = await moveUpload(ctx, uploadId, revision, claimedRecord, { status: "used" });
+		if (used === null) return fail("UPLOAD_IN_USE", `Upload ${uploadId} changed while this call was using it; nothing was written`);
+		committed = true;
+		revision = used;
+		return null;
+	};
 	return {
 		source: {
 			mimeType: record.contentType,
@@ -1217,11 +1295,21 @@ async function claimUpload(ctx: RouteContext, uploadId: string): Promise<Claimed
 				const bytes = file.bytes.buffer.slice(file.bytes.byteOffset, file.bytes.byteOffset + file.bytes.byteLength) as ArrayBuffer;
 				return { ok: true, bytes, mimeType: record.contentType, ext: IMAGE_TYPES[record.contentType]! };
 			},
+			commit,
+			rollback: async () => {
+				if (!committed) return;
+				const back = await moveUpload(ctx, uploadId, revision, { ...claimedRecord, status: "used" }, { status: "claimed" });
+				if (back !== null) {
+					committed = false;
+					revision = back;
+				}
+			},
 			consumedByReplace: async () => {
 				replaced = true;
 			},
 		},
 		finish: async () => {
+			if (!committed) await commit();
 			// The bytes now live in the replaced media item; the upload's own copy is no longer needed.
 			if (replaced) {
 				try {
@@ -1230,10 +1318,20 @@ async function claimUpload(ctx: RouteContext, uploadId: string): Promise<Claimed
 					ctx.log.warn("external-media could not delete a replaced upload", { uploadId, mediaId });
 				}
 			}
-			await ctx.kv.set(key, { ...record, status: "used" });
 		},
 		release: async () => {
-			await ctx.kv.set(key, { ...record, status: "uploaded" });
+			if (committed) {
+				// Partly applied: keep it used, and drop the upload's copy if its bytes already went into another item.
+				if (replaced) {
+					try {
+						await ctx.media?.delete?.(mediaId);
+					} catch {
+						ctx.log.warn("external-media could not delete a replaced upload", { uploadId, mediaId });
+					}
+				}
+				return;
+			}
+			await moveUpload(ctx, uploadId, revision, claimedRecord, { status: "uploaded" });
 		},
 	};
 }
@@ -1370,6 +1468,8 @@ async function placeImage(
 		if (!file.ok) return file;
 		const image = await file.source.toMedia(input, await options.filing());
 		if (!image.ok) return image;
+		const committed = await file.source.commit();
+		if (committed) return committed;
 		const blockKey = newBlockKey();
 		blocks.splice(at, 0, imageBlockValue({ _key: blockKey }, image));
 		const updated = await ctx.content.update(input.collection, entry.id, { [field]: blocks });
@@ -1432,8 +1532,13 @@ async function placeImage(
 		if (!swapReason && self && headers) {
 			const bytes = await file.read();
 			if (!bytes.ok) return bytes;
+			const committed = await file.commit();
+			if (committed) return committed;
 			const replaced = await replaceInPlace(ctx, self, headers, existing.id, bytes);
-			if (!replaced.ok) return replaced;
+			if (!replaced.ok) {
+				await file.rollback();
+				return replaced;
+			}
 			await file.consumedByReplace();
 			await applyMetadata(ctx, existing.id, input);
 			await setSource(ctx, existing.id, input.source);
@@ -1470,6 +1575,8 @@ async function placeImage(
 		// Not replaceable in place: add the file as new media and point this entry at it.
 		const image = await file.toMedia(input, await options.filing());
 		if (!image.ok) return image;
+		const committed = await file.commit();
+		if (committed) return committed;
 		const updated = await setOnEntry(image);
 		warnings.push(
 			`added as new media because ${swapReason}; only this entry now uses it, and ${existing.id} stays in the media library for other entries that use it`,
@@ -1494,6 +1601,8 @@ async function placeImage(
 	const image = await file.toMedia(input, await options.filing());
 	if (!image.ok) return image;
 	warnings.push(...image.warnings);
+	const committed = await file.commit();
+	if (committed) return committed;
 	const updated = await setOnEntry(image);
 	return {
 		ok: true,
@@ -1582,7 +1691,7 @@ export function createPlugin(options: MediaImportOptions = {}, deps: { selfFetch
 				handler: async (ctx) => {
 					const parsed = uploadUrlInput.safeParse(ctx.input);
 					if (!parsed.success) return fail("INVALID_INPUT", parsed.error.issues[0]?.message ?? "Invalid input");
-					return issueUpload(ctx, parsed.data);
+					return issueUpload(ctx, parsed.data, deps.selfFetcher);
 				},
 			},
 			// Where the upload URL points. Public: the URL's own token is the authorization,
@@ -1601,10 +1710,12 @@ export function createPlugin(options: MediaImportOptions = {}, deps: { selfFetch
 					const parsed = importUploadedInput.safeParse(ctx.input);
 					if (!parsed.success) return fail("INVALID_INPUT", parsed.error.issues[0]?.message ?? "Invalid input");
 					const input = parsed.data;
-					await sweepQuietly(ctx);
+					await sweepQuietly(ctx, deps.selfFetcher);
 					const upload = await claimUpload(ctx, input.uploadId);
 					if (!("source" in upload)) return upload;
 					try {
+						const committed = await upload.source.commit();
+						if (committed) return committed;
 						const image = await upload.source.toMedia(input, await filing());
 						if (!image.ok) {
 							await upload.release();
@@ -1626,7 +1737,7 @@ export function createPlugin(options: MediaImportOptions = {}, deps: { selfFetch
 					const parsed = placeUploadedInput.safeParse(ctx.input);
 					if (!parsed.success) return fail("INVALID_INPUT", parsed.error.issues[0]?.message ?? "Invalid input");
 					const input = parsed.data;
-					await sweepQuietly(ctx);
+					await sweepQuietly(ctx, deps.selfFetcher);
 					let upload: ClaimedUpload | null = null;
 					try {
 						const result = await placeImage(

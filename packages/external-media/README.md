@@ -112,7 +112,11 @@ Rules:
   library that no entry uses yet. When placed it is filed in the external
   media folder; when it replaced another item in place, it is deleted. Files
   never placed by `placeBy` are deleted, together with expired upload records,
-  the next time one of the upload tools runs.
+  the next time one of the upload tools runs, unless an entry uses them (for
+  example when someone picked one in the admin in the meantime).
+- An upload counts as used from the moment a Place call starts writing with
+  it. A call that fails after that point cannot be retried with the same
+  `uploadId`; call `Upload_Url` again.
 - The limit is 8 MiB, whatever the site's `maxUploadSize`: EmDash reads at most
   8 MiB from a plugin route's body.
 - `uploadUrl` is on the site's own domain (`/_emdash/api/plugins/external-media/upload`).
