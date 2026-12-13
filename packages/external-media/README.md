@@ -78,6 +78,10 @@ autofills the image in Canva, exports it and calls the tools above.
 - `emdash` ^1.3.0, `astro` >= 6
 - Cloudflare Workers runtime and the `SELF` binding for in-place replacement
 
+## Upgrading
+
+EmDash ties the approval of a plugin's MCP tools to their definitions (names, descriptions, input and output schemas). When an upgrade changes any of them, as 2.1.0 does, the tools disappear from MCP until an admin turns them off and on again under the plugin's MCP settings in the admin.
+
 ## Upgrading from 1.x
 
 `Replace_From_Url` is now `Place_From_Url`. Pass `collection` (there is no
