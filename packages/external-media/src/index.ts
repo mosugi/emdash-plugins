@@ -3,21 +3,27 @@
  * downloaded from allowed URLs on the server and put into the media library or
  * into content.
  *
+ * The tools follow EmDash's own media tools: getting an image in returns a
+ * media item (like `media_upload`), and putting it into an entry is a separate
+ * step. An image field needs no tool of its own: `content_update` with the
+ * field set to the media id is enough, as EmDash fills in the rest.
+ *
  * MCP tools:
- * - `external-media__Import_From_Url`: add an image to the media library.
- * - `external-media__Place_From_Url`: put an image into an entry: an image
- *   field, an image block in a Portable Text field, or a new block inserted
- *   into one. Changing an image that is already set needs `overwrite`; then a
- *   file of the same type replaces the media in place (same media id, like
- *   "Replace image" in the admin) and the copies of its metadata stored inside
- *   entries are refreshed, and a file of another type is added as new media
- *   for this entry only.
- * - `external-media__Upload_Url`, then `external-media__Place_Uploaded` /
- *   `external-media__Import_Uploaded`: the same, for a file the caller has
- *   rather than a URL. Upload_Url issues a one-time URL on the site's own
- *   origin; the caller POSTs the raw bytes there (no base64 in tool
- *   arguments), which adds them to the media library as they are, and then
- *   places or imports that upload by its id.
+ * - `external-media__Import_From_Url`: add an image from an allowed URL
+ *   to the media library.
+ * - `external-media__Upload_Url`, then `external-media__Import_Uploaded`: the
+ *   same for a file the caller has. Upload_Url issues a one-time URL on the
+ *   site's own origin; the caller POSTs the raw bytes there (no base64 in tool
+ *   arguments), which adds them to the media library as they are, and
+ *   Import_Uploaded finishes that upload as new media (like EmDash's
+ *   upload-url and media_create).
+ * - `external-media__Replace_Media`: replace a media item's file in place
+ *   (same id, like "Replace image" in the admin) from a URL or an upload, and
+ *   refresh the copies of its metadata stored inside entries. EmDash's MCP
+ *   has no tool for this.
+ * - `external-media__Place_Media`: put a media item into a Portable Text
+ *   field as an image block (insert, or repoint an image block) without the
+ *   caller rewriting the whole body, which is all `content_update` offers.
  * - `external-media__Source_Get` / `external-media__Source_Set`: read
  *   or record where an image came from, as a URL (e.g. the Canva design's edit
  *   URL `https://www.canva.com/design/DAxxxxxxxxx/edit`). The source
@@ -79,7 +85,7 @@ const MAX_BYTES = 8 * 1024 * 1024;
 const UPLOAD_KEY = "upload:";
 /** How long an upload URL accepts its POST. */
 const UPLOAD_URL_TTL_MS = 10 * 60 * 1000;
-/** How long an upload can be placed or imported after Upload_Url; later, the uploaded file is deleted. */
+/** How long an upload can be imported or used for a replacement after Upload_Url; later, the uploaded file is deleted. */
 const UPLOAD_TTL_MS = 60 * 60 * 1000;
 /** Expired uploads removed per call, so a backlog never makes one call slow. */
 const SWEEP_LIMIT = 20;
@@ -150,42 +156,34 @@ const collectionSchema = z
 	.min(1)
 	.describe("Collection slug of the entry, e.g. 'posts'. Read it from content_get or schema_list_collections.");
 
-/** Where Place_From_Url / Place_Uploaded put the image: everything but the image itself. */
-const placeTargetShape = {
+const mediaIdSchema = z.string().min(1).describe("Media id, e.g. from Import_From_Url / Import_Uploaded, media_list or an entry's image.");
+
+const replaceInput = z.object({
+	mediaId: mediaIdSchema.describe("Media item whose file is replaced. Its id stays the same."),
+	url: imageInputShape.url.optional().describe("HTTPS URL of the new file (e.g. a Canva export download URL). Give url or uploadId."),
+	uploadId: uploadIdSchema.optional().describe("uploadId from external-media__Upload_Url, after its uploadUrl received the new file. Give url or uploadId."),
+	alt: imageInputShape.alt,
+	caption: imageInputShape.caption,
+	source: sourceSchema.optional(),
+});
+
+const placeMediaInput = z.object({
+	mediaId: mediaIdSchema,
 	collection: collectionSchema,
 	id: z.string().min(1).describe("Entry ID (ULID). Slugs are not accepted; look the ID up with content_get first."),
 	field: z
 		.string()
 		.min(1)
 		.optional()
-		.describe(
-			"Image field, or with blockKey / insertAfter / insertAt a Portable Text field. Omit when the collection has only one field of that type; otherwise the call fails with AMBIGUOUS_FIELD and lists the candidates.",
-		),
+		.describe("Portable Text field. Omit when the collection has only one; otherwise the call fails with AMBIGUOUS_FIELD and lists the candidates."),
+	insertAfter: z.string().min(1).optional().describe("Insert a new image block after the block with this _key."),
+	insertAt: z.enum(["start", "end"]).optional().describe("Insert a new image block at the start or the end of the field."),
 	blockKey: z
 		.string()
 		.min(1)
 		.optional()
-		.describe("_key of an image block in a Portable Text field to set or replace."),
-	insertAfter: z
-		.string()
-		.min(1)
-		.optional()
-		.describe("Insert a new image block after the block with this _key in a Portable Text field."),
-	insertAt: z
-		.enum(["start", "end"])
-		.optional()
-		.describe("Insert a new image block at the start or the end of a Portable Text field."),
-	overwrite: z
-		.boolean()
-		.default(false)
-		.describe(
-			"Required to change an image that is already set. Without it the call stops with EXISTS and changes nothing. Ask the user before passing true: in-place replacement cannot be undone and shows on published pages at once.",
-		),
-};
-
-const placeInput = z.object({ ...imageInputShape, ...placeTargetShape });
-
-const placeUploadedInput = z.object({ ...uploadedImageShape, ...placeTargetShape });
+		.describe("_key of an existing image block to point at this media instead (its other settings are kept)."),
+});
 
 const sourceGetInput = z.object({
 	mediaId: z.string().min(1).optional().describe("Media id. Or give collection and id (and field or blockKey) to look it up from an entry."),
@@ -226,28 +224,31 @@ const errorFields = {
 	message: z.string().optional(),
 	/** AMBIGUOUS_FIELD / NO_FIELD / INVALID_FIELD: the fields that would fit. */
 	candidates: z.array(z.string()).optional(),
-	/** EXISTS: the image that is set now. */
-	current: z
-		.object({ mediaId: z.string(), mimeType: z.string().optional(), source: z.string().nullable().optional() })
-		.optional(),
 };
 
 const entryRef = z.object({ collection: z.string(), id: z.string() });
 
 const importOutput = z.object({ ...errorFields, ...mediaFields });
 
-const placeOutput = z.object({
+const replaceOutput = z.object({
 	...errorFields,
 	...mediaFields,
-	mode: z.enum(["replaced", "swapped", "added", "inserted"]).optional(),
+	usageLookup: z.enum(["index", "scan"]).optional(),
+	/** Entries whose stored copy of the media metadata was refreshed. */
+	copiesUpdated: z.array(entryRef).optional(),
+	/** Published entries without a draft, left as they are (their copy refreshes on the next edit). */
+	copiesSkippedPublished: z.array(entryRef).optional(),
+});
+
+const placeOutput = z.object({
+	...errorFields,
+	mode: z.enum(["inserted", "set"]).optional(),
+	mediaId: z.string().optional(),
 	field: z.string().optional(),
 	blockKey: z.string().optional(),
-	previousMediaId: z.string().optional(),
+	previousMediaId: z.string().nullable().optional(),
 	entryId: z.string().optional(),
 	entryStatus: z.string().optional(),
-	usageLookup: z.enum(["index", "scan"]).optional(),
-	copiesUpdated: z.array(entryRef).optional(),
-	copiesSkippedPublished: z.array(entryRef).optional(),
 });
 
 const sourceOutput = z.object({ ...errorFields, mediaId: z.string().optional(), source: z.string().nullable().optional() });
@@ -258,7 +259,7 @@ const uploadUrlOutput = z.object({
 	uploadId: z.string().optional(),
 	/** The POST must arrive before this. */
 	expiresAt: z.string().optional(),
-	/** Place_Uploaded / Import_Uploaded must be called before this; after it the uploaded file is deleted. */
+	/** Import_Uploaded / Replace_Media must be called before this; after it the uploaded file is deleted. */
 	placeBy: z.string().optional(),
 	method: z.literal("POST").optional(),
 	headers: z.record(z.string(), z.string()).optional(),
@@ -273,6 +274,7 @@ type Failure = {
 	current?: { mediaId: string; mimeType?: string; source?: string | null };
 };
 type ImportResult = z.infer<typeof importOutput>;
+type ReplaceResult = z.infer<typeof replaceOutput>;
 type PlaceResult = z.infer<typeof placeOutput>;
 type SourceResult = z.infer<typeof sourceOutput>;
 type EntryRef = z.infer<typeof entryRef>;
@@ -545,8 +547,8 @@ interface ImageBytes {
 }
 
 /**
- * Where the image of a Place or Import call comes from. The tools differ only
- * in this: Place_From_Url downloads a URL, Place_Uploaded uses a file already
+ * Where the image of an Import or Replace call comes from. The tools differ only
+ * in this: the URL tools download a URL, the upload tools use a file already
  * POSTed to an upload URL (and so already in the media library).
  */
 interface ImageSource {
@@ -692,28 +694,18 @@ async function replaceInPlace(
 	return { ok: true, ...dims, storageKey: body.data?.item?.storageKey ?? null };
 }
 
-/** Image field value in the same shape the admin and the MCP tools store. */
-function imageFieldValue(image: ImportedImage) {
-	return {
-		id: image.mediaId,
-		provider: "local",
-		filename: image.filename,
-		mimeType: image.mimeType,
-		width: image.width,
-		height: image.height,
-		alt: image.alt,
-		...(image.caption ? { caption: image.caption } : {}),
-		meta: {
-			storageKey: image.storageKey,
-			caption: image.caption,
-			blurhash: image.blurhash,
-			dominantColor: image.dominantColor,
-		},
-	};
+/** What an image block records about its media. */
+interface BlockImage {
+	mediaId: string;
+	url: string;
+	alt?: string | null;
+	caption?: string | null;
+	width?: number | null;
+	height?: number | null;
 }
 
-/** Portable Text image block for new media, keeping an existing block's identity and layout. */
-function imageBlockValue(previous: Record<string, unknown>, image: ImportedImage) {
+/** Portable Text image block for a media item, keeping an existing block's identity and layout. */
+function imageBlockValue(previous: Record<string, unknown>, image: BlockImage) {
 	const { asset: _asset, width: _w, height: _h, ...rest } = previous;
 	return {
 		...rest,
@@ -949,7 +941,7 @@ async function syncEntries(ctx: RouteContext, refs: EntryRef[], media: MediaItem
 // ---------------------------------------------------------------------------
 // Uploads: Upload_Url issues a one-time URL on the site's origin; a POST of
 // the raw bytes to it adds them to the media library unchanged (the "uploaded,
-// not placed" state); Place_Uploaded / Import_Uploaded then take it over.
+// not placed" state); Import_Uploaded / Replace_Media then take it over.
 // The record lives in plugin KV under `upload:<uploadId>`; only a hash of the
 // URL's token is stored.
 // ---------------------------------------------------------------------------
@@ -1081,7 +1073,7 @@ async function sweepUploads(ctx: RouteContext, selfFetcher: Fetcher | null | und
 			removed += 1;
 			continue;
 		}
-		// A claimed upload is being placed right now; give it the URL lifetime again before treating it as abandoned.
+		// A claimed upload is being used right now; give it the URL lifetime again before treating it as abandoned.
 		const grace = value.status === "claimed" ? UPLOAD_URL_TTL_MS : 0;
 		if (Date.parse(value.expiresAt) + grace > now) continue;
 		handled += 1;
@@ -1228,7 +1220,7 @@ async function receiveUpload(ctx: RouteContext) {
 }
 
 /**
- * An upload claimed for one Place or Import call. `source.commit()` marks it
+ * An upload claimed for one Import or Replace call. `source.commit()` marks it
  * used right before the first write that uses it. Call `finish` on success and
  * `release` otherwise; `release` hands the upload back only if it was never
  * committed, so a partly applied call cannot be repeated with it.
@@ -1418,202 +1410,142 @@ async function editorPanelBlocks(ctx: RouteContext): Promise<Block[]> {
 	return blocks;
 }
 
-/** Options shared by the Place tools. */
-interface PlaceOptions {
-	filing: () => Promise<Filing>;
-	selfFetcher?: Fetcher | null;
+/** Run `fn` with an upload claimed for this call, then mark it used or hand it back. */
+async function withUpload<T extends { ok: boolean }>(
+	ctx: RouteContext,
+	uploadId: string,
+	fn: (source: ImageSource) => Promise<T | Failure>,
+): Promise<T | Failure> {
+	const upload = await claimUpload(ctx, uploadId);
+	if (!("source" in upload)) return upload;
+	try {
+		const result = await fn(upload.source);
+		await (result.ok ? upload.finish() : upload.release());
+		return result;
+	} catch (error) {
+		await upload.release();
+		throw error;
+	}
 }
 
-type PlaceTarget = z.infer<typeof placeInput> | z.infer<typeof placeUploadedInput>;
+/**
+ * Replace a media item's file in place, keeping its id, so every page using
+ * it shows the new image, and refresh the copies of its metadata that entries
+ * store. Only a file of the same type (PNG, JPEG or WebP) can replace it.
+ */
+async function replaceMedia(
+	ctx: RouteContext,
+	input: z.infer<typeof replaceInput>,
+	acquire: () => Promise<{ ok: true; source: ImageSource } | Failure>,
+	selfFetcher: Fetcher | null | undefined,
+): Promise<ReplaceResult> {
+	if (!ctx.media) return fail("MEDIA_UNAVAILABLE", "Media access is not available on this site");
+	const existing = await ctx.media.get(input.mediaId);
+	if (!existing) return fail("NOT_FOUND", `Media ${input.mediaId} not found`);
+	const instead = "Import the new image as new media (Import_From_Url / Import_Uploaded) and point the entry at it instead";
+	if (!REPLACEABLE_TYPES.has(existing.mimeType)) {
+		return fail("NOT_REPLACEABLE", `EmDash can replace only PNG, JPEG or WebP in place; ${existing.id} is ${existing.mimeType}. ${instead}.`);
+	}
+	const self = selfFetcher ?? (await selfBinding());
+	const headers = callerAuthHeaders(ctx.request);
+	if (!self) return fail("REPLACE_UNAVAILABLE", `The SELF service binding is not configured, so files cannot be replaced in place. ${instead}.`);
+	if (!headers) return fail("REPLACE_UNAVAILABLE", "The request carries no credentials to forward to the media API");
+
+	const acquired = await acquire();
+	if (!acquired.ok) return acquired;
+	const file = acquired.source;
+	if (file.mimeType !== existing.mimeType) {
+		return fail("TYPE_MISMATCH", `The new file is ${file.mimeType} and ${existing.id} is ${existing.mimeType}; a replacement must have the same type. ${instead}.`);
+	}
+	const bytes = await file.read();
+	if (!bytes.ok) return bytes;
+	const committed = await file.commit();
+	if (committed) return committed;
+	const replaced = await replaceInPlace(ctx, self, headers, existing.id, bytes);
+	if (!replaced.ok) {
+		await file.rollback();
+		return replaced;
+	}
+	await file.consumedByReplace();
+	await applyMetadata(ctx, existing.id, input);
+	await setSource(ctx, existing.id, input.source);
+
+	// EmDash keeps a copy of the media metadata inside each entry; refresh them all.
+	const media = (await ctx.media.get(existing.id)) ?? existing;
+	const indexed = await usageFromIndex(ctx, self, headers, existing.id);
+	const refs = indexed ?? (await usageFromScan(ctx, existing.id));
+	const sync = await syncEntries(ctx, refs, media);
+	return {
+		ok: true,
+		mediaId: existing.id,
+		storageKey: replaced.storageKey ?? undefined,
+		url: media.url,
+		filename: media.filename,
+		mimeType: file.mimeType,
+		size: file.size,
+		width: replaced.width,
+		height: replaced.height,
+		source: await getSource(ctx, existing.id),
+		usageLookup: indexed ? "index" : "scan",
+		copiesUpdated: sync.updated,
+		copiesSkippedPublished: sync.skipped,
+		...(sync.warnings.length ? { warnings: sync.warnings } : {}),
+	};
+}
 
 /**
- * Put an image into an entry: Place_From_Url and Place_Uploaded. They differ
- * only in where the image comes from (`acquire`), which is called once the
- * target is known to be valid and, when it has an image, `overwrite` is set.
+ * Put a media item into an entry's Portable Text field as an image block:
+ * a new block (insertAfter / insertAt) or an existing image block pointed at it
+ * (blockKey). Draft-aware: a published entry gets a draft change.
  */
-async function placeImage(
-	ctx: RouteContext,
-	input: PlaceTarget,
-	acquire: () => Promise<{ ok: true; source: ImageSource } | Failure>,
-	options: PlaceOptions,
-): Promise<PlaceResult> {
-	if (!ctx.content?.update || !ctx.schema || !ctx.media) {
-		return fail("CONTENT_UNAVAILABLE", "Content or media access is not available");
-	}
+async function placeMedia(ctx: RouteContext, input: z.infer<typeof placeMediaInput>): Promise<PlaceResult> {
+	if (!ctx.content?.update || !ctx.schema || !ctx.media) return fail("CONTENT_UNAVAILABLE", "Content or media access is not available");
 	const targets = [input.blockKey, input.insertAfter, input.insertAt].filter((v) => v !== undefined);
-	if (targets.length > 1) return fail("INVALID_INPUT", "Give only one of blockKey, insertAfter and insertAt");
-	const inBody = targets.length === 1;
+	if (targets.length !== 1) return fail("INVALID_INPUT", "Give exactly one of insertAfter, insertAt and blockKey");
 
-	// Validate the target before downloading so a bad request changes nothing.
-	const resolved = await resolveField(ctx, input.collection, input.field, inBody ? "portableText" : "image");
+	const media = await ctx.media.get(input.mediaId);
+	if (!media) return fail("NOT_FOUND", `Media ${input.mediaId} not found`);
+	if (!media.mimeType.startsWith("image/")) return fail("NOT_AN_IMAGE", `Media ${media.id} is ${media.mimeType}, not an image`);
+	const resolved = await resolveField(ctx, input.collection, input.field, "portableText");
 	if (!resolved.ok) return resolved;
 	const field = resolved.field;
 	const entry: ContentItem | null = await ctx.content.get(input.collection, input.id);
 	if (!entry) return fail("NOT_FOUND", `Entry ${input.id} not found in ${input.collection}`);
-
 	// In collections with revisions, edits live in the draft revision until publish.
 	const entryData = await editableData(ctx, input.collection, entry);
 	if (!entryData) return fail("DRAFT_UNREADABLE", `Could not read the draft of ${input.collection}/${entry.id}`);
 	const blocks = Array.isArray(entryData[field]) ? [...(entryData[field] as unknown[])] : [];
+	const image: BlockImage = { mediaId: media.id, url: media.url, alt: media.alt, caption: media.caption, width: media.width, height: media.height };
 
-	// Insert a new image block into a Portable Text field.
-	if (input.insertAfter !== undefined || input.insertAt !== undefined) {
+	let blockKey: string;
+	let previousMediaId: string | null | undefined;
+	if (input.blockKey !== undefined) {
+		const index = blocks.findIndex((b) => isRecord(b) && b._key === input.blockKey);
+		const block = blocks[index];
+		if (!isRecord(block) || block._type !== "image") return fail("BLOCK_NOT_FOUND", `No image block with _key ${input.blockKey} in ${field}`);
+		previousMediaId = referencedMediaId(block);
+		blocks[index] = imageBlockValue(block, image);
+		blockKey = input.blockKey;
+	} else {
 		let at = input.insertAt === "start" ? 0 : blocks.length;
 		if (input.insertAfter !== undefined) {
 			const index = blocks.findIndex((b) => isRecord(b) && b._key === input.insertAfter);
 			if (index < 0) return fail("BLOCK_NOT_FOUND", `No block with _key ${input.insertAfter} in ${field}`);
 			at = index + 1;
 		}
-		const file = await acquire();
-		if (!file.ok) return file;
-		const image = await file.source.toMedia(input, await options.filing());
-		if (!image.ok) return image;
-		const committed = await file.source.commit();
-		if (committed) return committed;
-		const blockKey = newBlockKey();
+		blockKey = newBlockKey();
 		blocks.splice(at, 0, imageBlockValue({ _key: blockKey }, image));
-		const updated = await ctx.content.update(input.collection, entry.id, { [field]: blocks });
-		return {
-			ok: true,
-			mode: "inserted",
-			...mediaSummary(image),
-			source: input.source ?? null,
-			field,
-			blockKey,
-			entryId: updated.id,
-			entryStatus: updated.status,
-		};
 	}
-
-	let current: unknown = entryData[field];
-	let blockIndex = -1;
-	if (input.blockKey) {
-		blockIndex = blocks.findIndex((b) => isRecord(b) && b._key === input.blockKey);
-		const block = blocks[blockIndex];
-		if (!isRecord(block) || block._type !== "image") {
-			return fail("BLOCK_NOT_FOUND", `No image block with _key ${input.blockKey} in ${field}`);
-		}
-		current = block;
-	}
-	const mediaId = referencedMediaId(current);
-	const existing = mediaId ? await ctx.media.get(mediaId) : null;
-	if (existing && !input.overwrite) {
-		return {
-			...fail("EXISTS", `${input.collection}/${entry.id} already has an image in ${field}. Pass overwrite: true to change it.`),
-			current: { mediaId: existing.id, mimeType: existing.mimeType, source: await getSource(ctx, existing.id) },
-		};
-	}
-
-	const acquired = await acquire();
-	if (!acquired.ok) return acquired;
-	const file = acquired.source;
-	const warnings: string[] = [];
-
-	/** Point the entry's field or block at `image`. Draft-aware: a published entry gets a draft change. */
-	const setOnEntry = async (image: ImportedImage) => {
-		const data: Record<string, unknown> = {};
-		if (input.blockKey) {
-			blocks[blockIndex] = imageBlockValue(blocks[blockIndex] as Record<string, unknown>, image);
-			data[field] = blocks;
-		} else data[field] = imageFieldValue(image);
-		return ctx.content!.update!(input.collection, entry.id, data);
-	};
-
-	if (existing) {
-		// Same media id where possible: every place that uses it shows the new image at once.
-		const self = options.selfFetcher ?? (await selfBinding());
-		const headers = callerAuthHeaders(ctx.request);
-		let swapReason: string | null = null;
-		if (!REPLACEABLE_TYPES.has(existing.mimeType)) swapReason = `EmDash cannot replace ${existing.mimeType} in place`;
-		else if (file.mimeType !== existing.mimeType) swapReason = `the new file is ${file.mimeType}, the current one ${existing.mimeType}`;
-		else if (!self) swapReason = "the SELF service binding is not configured";
-		else if (!headers) swapReason = "the request carries no credentials to forward";
-
-		if (!swapReason && self && headers) {
-			const bytes = await file.read();
-			if (!bytes.ok) return bytes;
-			const committed = await file.commit();
-			if (committed) return committed;
-			const replaced = await replaceInPlace(ctx, self, headers, existing.id, bytes);
-			if (!replaced.ok) {
-				await file.rollback();
-				return replaced;
-			}
-			await file.consumedByReplace();
-			await applyMetadata(ctx, existing.id, input);
-			await setSource(ctx, existing.id, input.source);
-
-			// EmDash keeps a copy of the media metadata inside each entry; refresh them all.
-			const media = (await ctx.media.get(existing.id)) ?? existing;
-			const indexed = await usageFromIndex(ctx, self, headers, existing.id);
-			const refs = indexed ?? (await usageFromScan(ctx, existing.id));
-			refs.push({ collection: input.collection, id: entry.id });
-			const sync = await syncEntries(ctx, refs, media);
-			warnings.push(...sync.warnings);
-			const after = await ctx.content.get(input.collection, entry.id);
-			return {
-				ok: true,
-				mode: "replaced",
-				mediaId: existing.id,
-				storageKey: replaced.storageKey ?? undefined,
-				mimeType: file.mimeType,
-				size: file.size,
-				width: replaced.width,
-				height: replaced.height,
-				source: await getSource(ctx, existing.id),
-				field,
-				...(input.blockKey ? { blockKey: input.blockKey } : {}),
-				entryId: entry.id,
-				entryStatus: after?.status ?? entry.status,
-				usageLookup: indexed ? "index" : "scan",
-				copiesUpdated: sync.updated,
-				copiesSkippedPublished: sync.skipped,
-				...(warnings.length ? { warnings } : {}),
-			};
-		}
-
-		// Not replaceable in place: add the file as new media and point this entry at it.
-		const image = await file.toMedia(input, await options.filing());
-		if (!image.ok) return image;
-		const committed = await file.commit();
-		if (committed) return committed;
-		const updated = await setOnEntry(image);
-		warnings.push(
-			`added as new media because ${swapReason}; only this entry now uses it, and ${existing.id} stays in the media library for other entries that use it`,
-			...image.warnings,
-		);
-		return {
-			ok: true,
-			mode: "swapped",
-			...mediaSummary(image),
-			source: input.source ?? null,
-			field,
-			...(input.blockKey ? { blockKey: input.blockKey } : {}),
-			previousMediaId: existing.id,
-			entryId: updated.id,
-			entryStatus: updated.status,
-			warnings,
-		};
-	}
-
-	// Nothing to replace: add the image and set it on the entry.
-	if (mediaId) warnings.push(`current media ${mediaId} no longer exists; added a new image`);
-	const image = await file.toMedia(input, await options.filing());
-	if (!image.ok) return image;
-	warnings.push(...image.warnings);
-	const committed = await file.commit();
-	if (committed) return committed;
-	const updated = await setOnEntry(image);
+	const updated = await ctx.content.update(input.collection, entry.id, { [field]: blocks });
 	return {
 		ok: true,
-		mode: "added",
-		...mediaSummary(image),
-		source: input.source ?? null,
+		mode: input.blockKey !== undefined ? "set" : "inserted",
+		mediaId: media.id,
 		field,
-		...(input.blockKey ? { blockKey: input.blockKey } : {}),
+		blockKey,
+		...(previousMediaId !== undefined ? { previousMediaId } : {}),
 		entryId: updated.id,
 		entryStatus: updated.status,
-		...(warnings.length ? { warnings } : {}),
 	};
 }
 
@@ -1624,7 +1556,6 @@ export function createPlugin(options: MediaImportOptions = {}, deps: { selfFetch
 		folder,
 		self: folder ? (deps.selfFetcher !== undefined ? deps.selfFetcher : await selfBinding()) : null,
 	});
-	const placeOptions: PlaceOptions = { filing, selfFetcher: deps.selfFetcher };
 
 	return definePlugin({
 		id: PLUGIN_ID,
@@ -1665,25 +1596,6 @@ export function createPlugin(options: MediaImportOptions = {}, deps: { selfFetch
 					return { ok: true, ...mediaSummary(image), source: parsed.data.source ?? null };
 				},
 			},
-			"place-image": {
-				methods: ["POST"],
-				request: { body: "json" },
-				permission: "content:edit_any",
-				handler: async (ctx): Promise<PlaceResult> => {
-					const parsed = placeInput.safeParse(ctx.input);
-					if (!parsed.success) return fail("INVALID_INPUT", parsed.error.issues[0]?.message ?? "Invalid input");
-					const input = parsed.data;
-					return placeImage(
-						ctx,
-						input,
-						async () => {
-							const file = await download(ctx, input.url, allowedHosts);
-							return file.ok ? { ok: true, source: downloadedSource(ctx, file, input.filename) } : file;
-						},
-						placeOptions,
-					);
-				},
-			},
 			"upload-url": {
 				methods: ["POST"],
 				request: { body: "json" },
@@ -1711,54 +1623,50 @@ export function createPlugin(options: MediaImportOptions = {}, deps: { selfFetch
 					if (!parsed.success) return fail("INVALID_INPUT", parsed.error.issues[0]?.message ?? "Invalid input");
 					const input = parsed.data;
 					await sweepQuietly(ctx, deps.selfFetcher);
-					const upload = await claimUpload(ctx, input.uploadId);
-					if (!("source" in upload)) return upload;
-					try {
-						const committed = await upload.source.commit();
+					return withUpload(ctx, input.uploadId, async (source) => {
+						const committed = await source.commit();
 						if (committed) return committed;
-						const image = await upload.source.toMedia(input, await filing());
-						if (!image.ok) {
-							await upload.release();
-							return image;
-						}
-						await upload.finish();
+						const image = await source.toMedia(input, await filing());
+						if (!image.ok) return image;
 						return { ok: true, ...mediaSummary(image), source: input.source ?? null };
-					} catch (error) {
-						await upload.release();
-						throw error;
-					}
+					});
 				},
 			},
-			"place-uploaded": {
+			"replace-media": {
+				methods: ["POST"],
+				request: { body: "json" },
+				permission: "content:edit_any",
+				handler: async (ctx): Promise<ReplaceResult> => {
+					const parsed = replaceInput.safeParse(ctx.input);
+					if (!parsed.success) return fail("INVALID_INPUT", parsed.error.issues[0]?.message ?? "Invalid input");
+					const input = parsed.data;
+					if ((input.url === undefined) === (input.uploadId === undefined)) return fail("INVALID_INPUT", "Give exactly one of url and uploadId");
+					if (input.url !== undefined) {
+						const url = input.url;
+						return replaceMedia(
+							ctx,
+							input,
+							async () => {
+								const file = await download(ctx, url, allowedHosts);
+								return file.ok ? { ok: true, source: downloadedSource(ctx, file, undefined) } : file;
+							},
+							deps.selfFetcher,
+						);
+					}
+					await sweepQuietly(ctx, deps.selfFetcher);
+					return withUpload(ctx, input.uploadId!, (source) =>
+						replaceMedia(ctx, input, async () => ({ ok: true, source }), deps.selfFetcher),
+					);
+				},
+			},
+			"place-media": {
 				methods: ["POST"],
 				request: { body: "json" },
 				permission: "content:edit_any",
 				handler: async (ctx): Promise<PlaceResult> => {
-					const parsed = placeUploadedInput.safeParse(ctx.input);
+					const parsed = placeMediaInput.safeParse(ctx.input);
 					if (!parsed.success) return fail("INVALID_INPUT", parsed.error.issues[0]?.message ?? "Invalid input");
-					const input = parsed.data;
-					await sweepQuietly(ctx, deps.selfFetcher);
-					let upload: ClaimedUpload | null = null;
-					try {
-						const result = await placeImage(
-							ctx,
-							input,
-							async () => {
-								const claimed = await claimUpload(ctx, input.uploadId);
-								if (!("source" in claimed)) return claimed;
-								upload = claimed;
-								return { ok: true, source: claimed.source };
-							},
-							placeOptions,
-						);
-						const claimed = upload as ClaimedUpload | null;
-						if (claimed) await (result.ok ? claimed.finish() : claimed.release());
-						return result;
-					} catch (error) {
-						const claimed = upload as ClaimedUpload | null;
-						if (claimed) await claimed.release();
-						throw error;
-					}
+					return placeMedia(ctx, parsed.data);
 				},
 			},
 			"source-get": {
@@ -1806,42 +1714,42 @@ export function createPlugin(options: MediaImportOptions = {}, deps: { selfFetch
 			tools: {
 				Import_From_Url: {
 					description:
-						"Download an image from an allowed HTTPS URL (e.g. a Canva export download URL) and add it to the media library (filed in the site's external media folder, not the Main library) without changing any content. Pass source (a URL such as the Canva design's edit URL) to record where it came from. To put an image into an entry, use external-media__Place_From_Url instead.",
+						"Download an image from an allowed HTTPS URL (e.g. a Canva export download URL) and add it to the media library (filed in the site's external media folder, not the Main library). Returns the media item, like media_upload. Pass source (a URL such as the Canva design's edit URL) to record where it came from. To use it in an entry: for an image field, content_update with the field set to the returned mediaId; for a Portable Text body, external-media__Place_Media.",
 					route: "import-from-url",
 					input: importInput,
 					output: importOutput,
 					destructive: false,
 				},
-				Place_From_Url: {
-					description:
-						"Put an image from an allowed HTTPS URL (e.g. a Canva export) into an entry, in one call: an image field, an image block in a Portable Text field (blockKey), or a new image block inserted into a Portable Text field (insertAfter a block's _key, or insertAt start / end). collection is required; field may be omitted when the collection has only one field of the needed type. An empty target gets a new image (published entries get a draft change). A target that already has an image is changed only with overwrite: true, otherwise the call returns EXISTS with the current image; ask the user before overwriting. With overwrite, a file of the same type (PNG, JPEG or WebP) replaces the media in place, keeping its id: this cannot be undone and every page using it, published ones included, shows the new image at once. A file of another type is added as new media and only this entry is pointed at it (mode 'swapped'). Pass source (e.g. https://www.canva.com/design/<designId>/edit) to record where the image came from.",
-					route: "place-image",
-					input: placeInput,
-					output: placeOutput,
-					destructive: true,
-				},
 				Upload_Url: {
 					description:
-						"Get a one-time URL to send an image file you have locally (e.g. a PNG exported from draw.io) to the site, without base64 and without a public URL. Give filename (with extension), contentType (image/png, image/jpeg or image/webp) and the exact size in bytes (at most 8 MiB). Then POST the raw file to uploadUrl within 10 minutes, with Content-Type: application/octet-stream, e.g. `curl -fsS -X POST -H 'Content-Type: application/octet-stream' --data-binary @diagram.png \"$uploadUrl\"`. The bytes are stored exactly as sent (no re-encoding), so embedded data such as draw.io's diagram survives. The file is then in the media library but not yet placed: call external-media__Place_Uploaded or external-media__Import_Uploaded with uploadId before placeBy (1 hour), or it is deleted. The URL works once, for the user who asked for it. The uploadUrl is on the site's own domain; a sandbox with a network allowlist must allow that domain.",
+						"Get a one-time URL to send an image file you have locally (e.g. a PNG exported from draw.io) to the site, without base64 and without a public URL. Give filename (with extension), contentType (image/png, image/jpeg or image/webp) and the exact size in bytes (at most 8 MiB). Then POST the raw file to uploadUrl within 10 minutes, with Content-Type: application/octet-stream, e.g. `curl -fsS -X POST -H 'Content-Type: application/octet-stream' --data-binary @diagram.png \"$uploadUrl\"`. The bytes are stored exactly as sent (no re-encoding), so embedded data such as draw.io's diagram survives. Then pass uploadId to external-media__Import_Uploaded (new media) or external-media__Replace_Media (new file for existing media) before placeBy (1 hour); an upload left unused is deleted. The URL works once, for the user who asked for it. It is on the site's own domain; a sandbox with a network allowlist must allow that domain.",
 					route: "upload-url",
 					input: uploadUrlInput,
 					output: uploadUrlOutput,
 					destructive: false,
 				},
-				Place_Uploaded: {
-					description:
-						"Same as external-media__Place_From_Url, for a file sent through external-media__Upload_Url: pass uploadId instead of url. Puts the image into an entry: an image field, an image block in a Portable Text field (blockKey), or a new image block inserted into one (insertAfter a block's _key, or insertAt start / end). A target that already has an image is changed only with overwrite: true, otherwise the call returns EXISTS and the upload stays available; ask the user before overwriting. With overwrite, a file of the same type (PNG, JPEG or WebP) replaces the media in place, keeping its id: this cannot be undone and every page using it, published ones included, shows the new image at once. A file of another type becomes new media and only this entry is pointed at it (mode 'swapped'). Pass source to record where the image came from (e.g. the draw.io file's URL). Each upload can be used once.",
-					route: "place-uploaded",
-					input: placeUploadedInput,
-					output: placeOutput,
-					destructive: true,
-				},
 				Import_Uploaded: {
 					description:
-						"Same as external-media__Import_From_Url, for a file sent through external-media__Upload_Url: pass uploadId instead of url. Keeps the uploaded file in the media library (filed in the site's external media folder) with alt, caption and source, without changing any entry. Each upload can be used once.",
+						"Finish an upload from external-media__Upload_Url as new media: files it in the site's external media folder and sets alt, caption and source. Returns the media item, like media_upload. Use it like Import_From_Url's result: content_update with an image field set to the mediaId, or external-media__Place_Media for a Portable Text body. Each upload can be used once.",
 					route: "import-uploaded",
 					input: importUploadedInput,
 					output: importOutput,
+					destructive: false,
+				},
+				Replace_Media: {
+					description:
+						"Replace the file of an existing media item in place, keeping its id: every entry and page using it, published ones included, shows the new image at once, and the copies of its metadata stored in entries are refreshed. This cannot be undone; ask the user first. Give mediaId and the new file as url (an allowed HTTPS URL, e.g. a Canva export) or uploadId (from external-media__Upload_Url). The new file must have the same type as the current one (PNG, JPEG or WebP); otherwise the call returns TYPE_MISMATCH and changes nothing: then import the new file as new media and point the entry at it instead (that changes only that entry). Pass source to record where the new file came from.",
+					route: "replace-media",
+					input: replaceInput,
+					output: replaceOutput,
+					destructive: true,
+				},
+				Place_Media: {
+					description:
+						"Put a media item into a Portable Text field of an entry as an image block, without rewriting the body yourself: a new block after the block with _key insertAfter, or at insertAt start / end; or point an existing image block (blockKey) at this media, keeping its other settings. The block gets the media's URL, size, alt and caption. Draft-aware: a published entry gets a draft change. For an image field, use content_update with the field set to the mediaId instead.",
+					route: "place-media",
+					input: placeMediaInput,
+					output: placeOutput,
 					destructive: false,
 				},
 				Source_Get: {
@@ -1854,7 +1762,7 @@ export function createPlugin(options: MediaImportOptions = {}, deps: { selfFetch
 				},
 				Source_Set: {
 					description:
-						"Record or clear the URL an image came from (e.g. the Canva design's edit URL https://www.canva.com/design/<designId>/edit). Usually not needed: Import_From_Url and Place_From_Url record source themselves. Use it for images added without one. Stored with the media in this plugin, never shown on the site; the entry editor's 外部メディア panel shows it as a 'ソースを開く' link.",
+						"Record or clear the URL an image came from (e.g. the Canva design's edit URL https://www.canva.com/design/<designId>/edit). Usually not needed: the import and replace tools record source themselves. Use it for images added without one. Stored with the media in this plugin, never shown on the site; the entry editor's 外部メディア panel shows it as a 'ソースを開く' link.",
 					route: "source-set",
 					input: sourceSetInput,
 					output: sourceOutput,

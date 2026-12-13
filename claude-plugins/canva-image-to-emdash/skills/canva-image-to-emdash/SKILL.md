@@ -5,7 +5,7 @@ description: "Canvaで画像を作ってEmDashサイトの記事に入れると�
 
 # Canva画像をEmDash記事に入れる
 
-対象：接続中のいずれかのEmDashサイトのMCPと、そのサイトに入っている external-media プラグインのツール（`external-media__Place_From_Url`、`external-media__Import_From_Url`、`external-media__Source_Get`、`external-media__Source_Set`）。Canvaのコネクタ（Canva MCP）。
+対象：接続中のいずれかのEmDashサイトのMCPと、そのサイトに入っている external-media プラグインのツール（`external-media__Import_From_Url`、`external-media__Place_Media`、`external-media__Replace_Media`、`external-media__Source_Get`、`external-media__Source_Set`）。Canvaのコネクタ（Canva MCP）。
 
 | やりたいこと | 使う手順 |
 | --- | --- |
@@ -16,7 +16,7 @@ description: "Canvaで画像を作ってEmDashサイトの記事に入れると�
 
 - **Canvaのコネクタ**：Claudeの設定で Canva を接続しておく。アイキャッチにブランドテンプレートを使う場合（B1）は、ブランドテンプレートが使えるCanvaのプラン（Pro / Teams など）が必要。テンプレートなし（B2・B3）なら不要。
 - **EmDashサイトのMCP**：サイトの `/_emdash/api/mcp` をコネクタとして接続しておく。
-- **external-media プラグイン**：サイトに `@mosugi/emdash-plugin-external-media`（2.0以降）を入れておく。同じメディアIDのままの差し替えには `wrangler.jsonc` の `SELF` サービスバインディングも必要（なければ新しいメディアとして付け替わる。プラグインのREADMEを参照）。
+- **external-media プラグイン**：サイトに `@mosugi/emdash-plugin-external-media`（3.0以降）を入れておく。同じメディアIDのままの差し替え（`Replace_Media`）には `wrangler.jsonc` の `SELF` サービスバインディングも必要（なければ `REPLACE_UNAVAILABLE` が返る。プラグインのREADMEを参照）。
 
 どれかが欠けていたら、何が足りないかをユーザーに伝えて止める。
 
@@ -30,8 +30,8 @@ description: "Canvaで画像を作ってEmDashサイトの記事に入れると�
 ## 0. 確認（最初に必ず）
 
 1. **どのサイトか**：EmDashのMCPが複数つながっている場合がある。依頼の記事がどのサイトのものかを、`settings_get` のサイト名や `search` / `content_get` で記事が見つかるかで確かめる。分からなければユーザーに1行で聞く。以降はそのサイトのMCPだけを使い、`settings_get` で取ったサイト名を「サイト名」として使う。
-2. **external-media があるか**：そのサイトのMCPに `external-media__Place_From_Url` があるか確かめる。なければ取り込みはできないので、プラグインの導入（`Replace_From_Url` しかない場合は 2.0 への更新）が必要だとユーザーに伝えて止める。代わりに管理画面から手で入れる前提で、書き出しURLだけ渡すことはできる。
-3. **記事のコレクションとフィールド**：記事のコレクション（例：`posts`）を `content_get` の結果で確かめる。フィールド名はサイトごとに違う。画像フィールドや本文（Portable Text）フィールドがコレクションに1つずつなら、以降のツールで `field` を省略してよい。`AMBIGUOUS_FIELD` が返ったら `candidates` からアイキャッチ・本文に当たるものを選び、`field` を付けて呼び直す。迷うときは `schema_get_collection` でラベルを見る。
+2. **external-media があるか**：そのサイトのMCPに `external-media__Import_From_Url` と `external-media__Place_Media` があるか確かめる。なければ取り込みはできないので、プラグインの導入（`Place_From_Url` や `Replace_From_Url` しかない場合は 3.0 への更新）が必要だとユーザーに伝えて止める。代わりに管理画面から手で入れる前提で、書き出しURLだけ渡すことはできる。
+3. **記事のコレクションとフィールド**：記事のコレクション（例：`posts`）を `content_get` の結果で確かめる。フィールド名はサイトごとに違う。アイキャッチの画像フィールド名は `content_get` の返り値で確かめる。本文（Portable Text）フィールドがコレクションに1つなら `Place_Media` の `field` を省略してよい。`AMBIGUOUS_FIELD` が返ったら `candidates` から本文に当たるものを選び、`field` を付けて呼び直す。迷うときは `schema_get_collection` でラベルを見る。
 4. **Canvaのフォルダ**：Canvaの「プロジェクト」の中に、`<ドメイン>/<記事スラッグ>` の2階層で置く。
    - ドメインは `settings_get` の `url` のホスト名（例：`mosugi.com`、`dojo.mosugi.com`）。サイト名（mosugeek など）ではなくドメインを使う。
    - `search-folders` でドメイン名のフォルダを探し、なければ `create-folder`（parent は `root`）で作る。その中に記事のスラッグのフォルダを `list-folder-items` で探し、なければ作る。
@@ -121,19 +121,26 @@ description: "Canvaで画像を作ってEmDashサイトの記事に入れると�
 
 ## C. 取り込み（共通）
 
-記事への取り込みは `external-media__Place_From_Url` 1つで行う。共通で渡すもの：`collection`、`id`（記事ID）、`url`（書き出しURL）、`alt`、`source`。
+取り込みは2段階で行う。まず `external-media__Import_From_Url` で画像をメディアライブラリに入れ、返ってきた `mediaId` を記事に入れる。差し替えは `external-media__Replace_Media` で行う。
 
-`source` には必ずデザインの編集URL（`https://www.canva.com/design/<デザインID>/edit`）を渡す。後で `Source_Get` から同じデザインを開き直せる。
+`Import_From_Url` に渡すもの：`url`（書き出しURL）、`alt`、`source`。`source` には必ずデザインの編集URL（`https://www.canva.com/design/<デザインID>/edit`）を渡す。後で `Source_Get` から同じデザインを開き直せる。
 
-- **本文に新しく入れる**：`insertAfter` に直前のブロックの `_key`（`content_get` で確かめる）、または `insertAt: "start"` / `"end"`。画像ブロックの作成と本文の保存はツールが行う。返ってきた `blockKey` が新しいブロックの `_key`。
-- **アイキャッチを付ける**：対象を指定しない（画像フィールドが複数あれば `field` を付ける）。
-- **本文の画像を差し替える**：`blockKey` に画像ブロックの `_key`、`overwrite: true`。
-- **アイキャッチを差し替える**：`overwrite: true`。
+### 新しく入れる
 
-差し替えの扱い：
+- **本文に入れる**：`Import_From_Url` → `external-media__Place_Media` に `mediaId`、`collection`、`id`（記事ID）と、`insertAfter` に直前のブロックの `_key`（`content_get` で確かめる）、または `insertAt: "start"` / `"end"`。画像ブロックの作成（URL、寸法、alt）と本文の保存はツールが行うので、本文を `content_update` で書き直さない。返ってきた `blockKey` が新しいブロックの `_key`。
+- **アイキャッチを付ける**：`Import_From_Url` → `content_get` で `_rev` を取り、`content_update` で画像フィールドに `mediaId`（文字列）を入れる。ほかのフィールドは渡さない。
 
-- `overwrite` なしで既に画像があると `EXISTS` が返り、何も変わらない。差し替えは元に戻せず公開中のページにもすぐ出るので、`current` の画像を示してユーザーに確認してから `overwrite: true` で呼び直す。
-- 結果の `mode` をユーザーに伝える。`replaced`：同じメディアIDのまま上書き（その画像を使う全ページに反映）。`swapped`：形式が違うなどで新しいメディアとして付け替え（この記事だけ。公開済みの記事は下書きの変更になる）。`added` / `inserted`：新しく追加（公開済みの記事は下書きの変更）。
+### 差し替える
+
+差し替えは、今の画像を確かめ、ユーザーに確認してから行う。
+
+1. **今の画像を確かめる**：本文の画像は `content_get` の本文から対象の画像ブロック（`_key` と `asset._ref` がメディアID）を、アイキャッチは画像フィールドの値（`id` がメディアID）を見る。`Source_Get` でも元デザインとメディアIDが分かる。
+2. **元と同じ形式なら `Replace_Media`**：`mediaId` と `url`（書き出しURL）、`source`。メディアIDはそのままでファイルだけが替わり、その画像を使う全ページ（公開中も含む）にすぐ出る。元に戻せないので、実行前にユーザーに確認する。
+3. **形式が違うとき**：`Replace_Media` は `TYPE_MISMATCH` を返して何も変えない。その場合は `Import_From_Url` で新しいメディアとして入れ、本文の画像は `Place_Media` の `blockKey` で、アイキャッチは `content_update` で新しい `mediaId` に付け替える。変わるのはこの記事だけで、古いメディアはライブラリに残る。
+
+### 伝えること
+
+- 何をしたか（新しく追加した、同じメディアIDのまま差し替えた、新しいメディアに付け替えた）をユーザーに伝える。公開済みの記事への追加・付け替えは下書きの変更になる。`Replace_Media` は下書きを経ずに公開中のページにも出る。
 - 記事の公開はユーザーの指示があるまでしない。
 
 ## 注意

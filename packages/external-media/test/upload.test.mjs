@@ -1,4 +1,4 @@
-// Checks Upload_Url -> POST -> Place_Uploaded / Import_Uploaded against a mocked plugin context. Run after `pnpm build`.
+// Checks Upload_Url -> POST -> Import_Uploaded / Replace_Media against a mocked plugin context. Run after `pnpm build`.
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { crc32, deflateSync } from "node:zlib";
@@ -74,6 +74,7 @@ function makeSite({ entryData = {}, media = {}, noDelete = false } = {}) {
 		failUpload: false,
 		failUpdate: false,
 		failReplace: false,
+		failMetadata: false,
 	};
 	let n = 0;
 	let rev = 0;
@@ -130,7 +131,10 @@ function makeSite({ entryData = {}, media = {}, noDelete = false } = {}) {
 							return store.bytes.delete(id);
 						},
 					}),
-			updateMetadata: async (id, patch) => Object.assign(store.media[id], patch),
+			updateMetadata: async (id, patch) => {
+				if (store.failMetadata) throw new Error("metadata failed");
+				return Object.assign(store.media[id], patch);
+			},
 		},
 		...(user ? { user: { id: user, email: `${user}@x`, name: user, role: 40 } } : {}),
 	});
@@ -186,14 +190,33 @@ async function issue(site, type, file, user) {
 
 // --- tests ------------------------------------------------------------------
 
+const realNow = Date.now;
+async function later(fn, ms = 2 * 60 * 60 * 1000) {
+	try {
+		Date.now = () => realNow() + ms;
+		return await fn();
+	} finally {
+		Date.now = realNow;
+	}
+}
+async function uploaded(site, file = FILES["image/png"], type = "image/png", user) {
+	const u = await issue(site, type, file, user);
+	await site.post(u.uploadUrl, file);
+	return { ...u, mediaId: site.store.kv.get(`upload:${u.uploadId}`).value.mediaId };
+}
+const withOld = (mimeType = "image/png") => ({
+	entryData: { cover: { id: "OLD", provider: "local" } },
+	media: { OLD: { id: "OLD", mimeType, filename: "old.png", url: "/m/OLD" } },
+});
+
 test("sniffImageType reads PNG, JPEG and WebP", () => {
 	for (const [type, file] of Object.entries(FILES)) assert.equal(sniffImageType(file), type);
 	assert.equal(sniffImageType(new Uint8Array([1, 2, 3, 4])), null);
 });
 
-test("Upload_Url -> POST -> Place_Uploaded works for PNG, JPEG and WebP", async () => {
+test("Upload_Url -> POST -> Import_Uploaded -> Place_Media works for PNG, JPEG and WebP", async () => {
 	for (const [type, file] of Object.entries(FILES)) {
-		const site = makeSite();
+		const site = makeSite({ entryData: { body: [{ _key: "b1", _type: "block" }] } });
 		const u = await issue(site, type, file);
 		assert.match(u.uploadUrl, /^https:\/\/site\.example\/_emdash\/api\/plugins\/external-media\/upload\?id=[\w-]+&t=[\w-]{40,}$/);
 		assert.equal(u.method, "POST");
@@ -203,15 +226,19 @@ test("Upload_Url -> POST -> Place_Uploaded works for PNG, JPEG and WebP", async 
 		const posted = await site.post(u.uploadUrl, file);
 		assert.equal(posted.status, "uploaded");
 
-		const r = await site.call("place-uploaded", { uploadId: u.uploadId, collection: "articles", id: "E1", alt: "図", source: "https://app.diagrams.net/#Hx" });
+		const r = await site.call("import-uploaded", { uploadId: u.uploadId, alt: "図", source: "https://app.diagrams.net/#Hx" });
 		assert.equal(r.ok, true, JSON.stringify(r));
-		assert.equal(r.mode, "added");
 		assert.equal(r.mimeType, type);
 		assert.equal(r.size, file.byteLength);
-		assert.equal(site.store.data.cover.id, r.mediaId);
 		assert.equal(site.store.media[r.mediaId].alt, "図");
 		assert.equal(site.store.kv.get(`source:${r.mediaId}`).value, "https://app.diagrams.net/#Hx");
 		assert.ok(site.store.media[r.mediaId].filename.endsWith(`.${type === "image/jpeg" ? "jpg" : type.split("/")[1]}`));
+		assert.equal(site.store.updates.length, 0, "importing changes no entry");
+
+		const placed = await site.call("place-media", { mediaId: r.mediaId, collection: "articles", id: "E1", insertAfter: "b1" });
+		assert.equal(placed.mode, "inserted", JSON.stringify(placed));
+		assert.equal(site.store.data.body[1].asset._ref, r.mediaId);
+		assert.equal(site.store.data.body[1].alt, "図");
 	}
 });
 
@@ -224,50 +251,32 @@ test("a draw.io PNG is stored byte for byte", async () => {
 	assert.equal(r.ok, true, JSON.stringify(r));
 	assert.deepEqual(site.store.bytes.get(r.mediaId), file);
 	assert.ok(Buffer.from(site.store.bytes.get(r.mediaId)).includes(Buffer.from("zTXtmxfile")));
-	assert.equal(site.store.updates.length, 0, "Import_Uploaded does not change entries");
 });
 
-test("overwrite with the same type keeps the media id and stores the bytes unchanged", async () => {
-	const site = makeSite({ entryData: { cover: { id: "OLD", provider: "local" } }, media: { OLD: { id: "OLD", mimeType: "image/png", filename: "old.png" } } });
+test("Replace_Media with an upload keeps the media id and stores the bytes unchanged", async () => {
+	const site = makeSite(withOld());
 	const file = FILES["image/png"];
-	const u = await issue(site, "image/png", file);
-	await site.post(u.uploadUrl, file);
-
-	let r = await site.call("place-uploaded", { uploadId: u.uploadId, collection: "articles", id: "E1" });
-	assert.equal(r.error, "EXISTS");
-	assert.equal(site.store.kv.get(`upload:${u.uploadId}`).value.status, "uploaded", "EXISTS leaves the upload usable");
-
-	r = await site.call("place-uploaded", { uploadId: u.uploadId, collection: "articles", id: "E1", overwrite: true });
+	const u = await uploaded(site, file);
+	const r = await site.call("replace-media", { mediaId: "OLD", uploadId: u.uploadId, source: "https://app.diagrams.net/#Hy" });
 	assert.equal(r.ok, true, JSON.stringify(r));
-	assert.equal(r.mode, "replaced");
 	assert.equal(r.mediaId, "OLD");
 	assert.equal(site.store.data.cover.id, "OLD");
 	assert.deepEqual(site.store.replaced[0].bytes, file);
-	const uploadMedia = site.store.kv.get(`upload:${u.uploadId}`).value.mediaId;
-	assert.ok(site.store.deleted.includes(uploadMedia), "the upload's own media item is removed after an in-place replace");
+	assert.deepEqual(site.store.bytes.get("OLD"), file);
+	assert.equal(site.store.kv.get("source:OLD").value, "https://app.diagrams.net/#Hy");
+	assert.ok(site.store.deleted.includes(u.mediaId), "the upload's own media item is removed after an in-place replace");
 	assert.equal(site.store.kv.get(`upload:${u.uploadId}`).value.status, "used");
 });
 
-test("overwrite with another type swaps in the uploaded media", async () => {
-	const site = makeSite({ entryData: { cover: { id: "OLD", provider: "local" } }, media: { OLD: { id: "OLD", mimeType: "image/jpeg" } } });
-	const file = FILES["image/png"];
-	const u = await issue(site, "image/png", file);
-	await site.post(u.uploadUrl, file);
-	const r = await site.call("place-uploaded", { uploadId: u.uploadId, collection: "articles", id: "E1", overwrite: true });
-	assert.equal(r.mode, "swapped");
-	assert.equal(r.previousMediaId, "OLD");
-	assert.equal(site.store.data.cover.id, r.mediaId);
-	assert.equal(site.store.deleted.length, 0);
-});
-
-test("insertAt puts an uploaded image block into a Portable Text field", async () => {
-	const site = makeSite({ entryData: { body: [{ _key: "b1", _type: "block" }] } });
-	const file = FILES["image/webp"];
-	const u = await issue(site, "image/webp", file);
-	await site.post(u.uploadUrl, file);
-	const r = await site.call("place-uploaded", { uploadId: u.uploadId, collection: "articles", id: "E1", insertAt: "end" });
-	assert.equal(r.mode, "inserted");
-	assert.equal(site.store.data.body[1].asset._ref, r.mediaId);
+test("Replace_Media with another type changes nothing and leaves the upload usable", async () => {
+	const site = makeSite(withOld("image/jpeg"));
+	const u = await uploaded(site);
+	let r = await site.call("replace-media", { mediaId: "OLD", uploadId: u.uploadId });
+	assert.equal(r.error, "TYPE_MISMATCH");
+	assert.equal(site.store.replaced.length, 0);
+	assert.equal(site.store.kv.get(`upload:${u.uploadId}`).value.status, "uploaded");
+	r = await site.call("import-uploaded", { uploadId: u.uploadId });
+	assert.equal(r.ok, true);
 });
 
 test("the POST rejects a size mismatch, a type mismatch, other body types and a bad token", async () => {
@@ -298,126 +307,56 @@ test("the POST rejects a size mismatch, a type mismatch, other body types and a 
 	assert.equal(Object.keys(site.store.media).length, 1);
 });
 
-test("Place_Uploaded rejects used, foreign, unsent and expired uploads", async () => {
-	const site = makeSite();
+test("uploads are refused when used, foreign, unsent or expired", async () => {
+	const site = makeSite(withOld());
 	const png = FILES["image/png"];
 
 	const u = await issue(site, "image/png", png);
-	let r = await site.call("place-uploaded", { uploadId: u.uploadId, collection: "articles", id: "E1" });
+	let r = await site.call("import-uploaded", { uploadId: u.uploadId });
 	assert.equal(r.error, "NOT_UPLOADED");
 	await site.post(u.uploadUrl, png);
 
-	r = await site.call("place-uploaded", { uploadId: u.uploadId, collection: "articles", id: "E1" }, "U2");
-	assert.equal(r.error, "UPLOAD_NOT_FOUND", "another user's upload");
 	r = await site.call("import-uploaded", { uploadId: u.uploadId }, "U2");
+	assert.equal(r.error, "UPLOAD_NOT_FOUND", "another user's upload");
+	r = await site.call("replace-media", { mediaId: "OLD", uploadId: u.uploadId }, "U2");
 	assert.equal(r.error, "UPLOAD_NOT_FOUND");
 
-	r = await site.call("place-uploaded", { uploadId: u.uploadId, collection: "articles", id: "E1" });
-	assert.equal(r.mode, "added");
 	r = await site.call("import-uploaded", { uploadId: u.uploadId });
+	assert.equal(r.ok, true);
+	r = await site.call("import-uploaded", { uploadId: u.uploadId });
+	assert.equal(r.error, "UPLOAD_USED");
+	r = await site.call("replace-media", { mediaId: "OLD", uploadId: u.uploadId });
 	assert.equal(r.error, "UPLOAD_USED");
 
 	r = await site.call("import-uploaded", { uploadId: "unknown" });
 	assert.equal(r.error, "UPLOAD_NOT_FOUND");
 
 	// Expiry: the URL after 10 minutes, the upload after an hour.
-	const realNow = Date.now;
-	try {
-		const late = await issue(site, "image/png", png);
-		Date.now = () => realNow() + 11 * 60 * 1000;
-		await rejects(site.post(late.uploadUrl, png), "UPLOAD_URL_EXPIRED", 410);
-		Date.now = realNow;
-
-		const unplaced = await issue(site, "image/png", png);
-		await site.post(unplaced.uploadUrl, png);
-		Date.now = () => realNow() + 61 * 60 * 1000;
-		r = await site.call("import-uploaded", { uploadId: unplaced.uploadId });
-		assert.ok(r.error === "UPLOAD_EXPIRED" || r.error === "UPLOAD_NOT_FOUND", r.error);
-	} finally {
-		Date.now = realNow;
-	}
+	const late = await issue(site, "image/png", png);
+	await later(() => rejects(site.post(late.uploadUrl, png), "UPLOAD_URL_EXPIRED", 410), 11 * 60 * 1000);
+	const unused = await uploaded(site);
+	r = await later(() => site.call("import-uploaded", { uploadId: unused.uploadId }), 61 * 60 * 1000);
+	assert.ok(r.error === "UPLOAD_EXPIRED" || r.error === "UPLOAD_NOT_FOUND", r.error);
 });
 
-test("expired uploads and their unplaced files are cleaned up", async () => {
+test("expired uploads and their unused files are cleaned up", async () => {
 	const site = makeSite();
-	const png = FILES["image/png"];
-	const placed = await issue(site, "image/png", png);
-	await site.post(placed.uploadUrl, png);
-	const placedResult = await site.call("place-uploaded", { uploadId: placed.uploadId, collection: "articles", id: "E1" });
-	const unplaced = await issue(site, "image/png", png);
-	await site.post(unplaced.uploadUrl, png);
-	const unplacedMedia = site.store.kv.get(`upload:${unplaced.uploadId}`).value.mediaId;
-	const unsent = await issue(site, "image/png", png);
+	const imported = await uploaded(site);
+	const importedResult = await site.call("import-uploaded", { uploadId: imported.uploadId });
+	const unused = await uploaded(site);
+	const unsent = await issue(site, "image/png", FILES["image/png"]);
 
-	const realNow = Date.now;
-	try {
-		Date.now = () => realNow() + 2 * 60 * 60 * 1000;
-		await issue(site, "image/png", png); // Upload_Url sweeps first
-	} finally {
-		Date.now = realNow;
-	}
-	for (const id of [placed.uploadId, unplaced.uploadId, unsent.uploadId]) assert.equal(site.store.kv.has(`upload:${id}`), false, id);
-	assert.ok(site.store.deleted.includes(unplacedMedia), "the unplaced file is deleted");
-	assert.ok(site.store.media[placedResult.mediaId], "a placed file stays");
+	await later(() => issue(site, "image/png", FILES["image/png"])); // Upload_Url sweeps first
+	for (const id of [imported.uploadId, unused.uploadId, unsent.uploadId]) assert.equal(site.store.kv.has(`upload:${id}`), false, id);
+	assert.ok(site.store.deleted.includes(unused.mediaId), "the unused file is deleted");
+	assert.ok(site.store.media[importedResult.mediaId], "an imported file stays");
 });
 
-test("Upload_Url validates its input and needs a user", async () => {
+test("the sweep keeps an unused upload's file when an entry uses it", async () => {
 	const site = makeSite();
-	let r = await site.call("upload-url", { filename: "a.gif", contentType: "image/gif", size: 10 });
-	assert.equal(r.error, "INVALID_INPUT");
-	r = await site.call("upload-url", { filename: "noext", contentType: "image/png", size: 10 });
-	assert.equal(r.error, "INVALID_INPUT");
-	r = await site.call("upload-url", { filename: "a.png", contentType: "image/png", size: 8 * 1024 * 1024 + 1 });
-	assert.equal(r.error, "INVALID_INPUT");
-	r = await site.call("upload-url", { filename: "a.png", contentType: "image/png", size: 10 }, null);
-	assert.equal(r.error, "NO_USER");
-});
-
-test("the plugin declares the upload route public and byte-bodied, and the new tools", () => {
-	const { plugin } = makeSite();
-	assert.equal(plugin.routes.upload.public, true);
-	assert.deepEqual(plugin.routes.upload.request, { body: "bytes", maxBytes: 8 * 1024 * 1024, headers: ["content-type"] });
-	for (const name of ["Import_From_Url", "Place_From_Url", "Source_Get", "Source_Set", "Upload_Url", "Place_Uploaded", "Import_Uploaded"]) {
-		assert.ok(plugin.mcp.tools[name], name);
-	}
-});
-
-// --- failure paths (review findings) ----------------------------------------
-
-const realNow = Date.now;
-async function later(fn, ms = 2 * 60 * 60 * 1000) {
-	try {
-		Date.now = () => realNow() + ms;
-		return await fn();
-	} finally {
-		Date.now = realNow;
-	}
-}
-async function uploaded(site, file = FILES["image/png"]) {
-	const u = await issue(site, "image/png", file);
-	await site.post(u.uploadUrl, file);
-	return { ...u, mediaId: site.store.kv.get(`upload:${u.uploadId}`).value.mediaId };
-}
-
-test("a failing entry update after commit keeps the upload used and its file", async () => {
-	const site = makeSite();
-	const u = await uploaded(site);
-	site.store.failUpdate = true;
-	await assert.rejects(site.call("place-uploaded", { uploadId: u.uploadId, collection: "articles", id: "E1" }));
-	assert.equal(site.store.kv.get(`upload:${u.uploadId}`).value.status, "used", "not handed back after a write was attempted");
-	site.store.failUpdate = false;
-	const r = await site.call("place-uploaded", { uploadId: u.uploadId, collection: "articles", id: "E1" });
-	assert.equal(r.error, "UPLOAD_USED");
-	await later(() => issue(site, "image/png", FILES["image/png"]));
-	assert.ok(site.store.media[u.mediaId], "the sweep never deletes a used upload's file");
-});
-
-test("the sweep keeps an unplaced upload's file when an entry uses it", async () => {
-	const site = makeSite();
-	const used = await uploaded(site); // e.g. picked by hand in the admin, or a call that died mid-way
-	const claimed = await uploaded(site);
-	const record = site.store.kv.get(`upload:${claimed.uploadId}`);
-	record.value.status = "claimed";
+	const used = await uploaded(site); // e.g. picked by hand in the admin
+	const claimed = await uploaded(site); // a call that died mid-way
+	site.store.kv.get(`upload:${claimed.uploadId}`).value.status = "claimed";
 	const unused = await uploaded(site);
 	site.store.usage[used.mediaId] = [{ collection: "articles", contentId: "E1" }];
 	site.store.usage[claimed.mediaId] = [{ collection: "articles", contentId: "E1" }];
@@ -428,6 +367,18 @@ test("the sweep keeps an unplaced upload's file when an entry uses it", async ()
 	for (const x of [used, claimed, unused]) assert.equal(site.store.kv.has(`upload:${x.uploadId}`), false);
 });
 
+test("a failure after Import_Uploaded commits keeps the upload used and its file", async () => {
+	const site = makeSite();
+	const u = await uploaded(site);
+	site.store.failMetadata = true;
+	await assert.rejects(site.call("import-uploaded", { uploadId: u.uploadId, alt: "x" }));
+	assert.equal(site.store.kv.get(`upload:${u.uploadId}`).value.status, "used");
+	site.store.failMetadata = false;
+	assert.equal((await site.call("import-uploaded", { uploadId: u.uploadId })).error, "UPLOAD_USED");
+	await later(() => issue(site, "image/png", FILES["image/png"]));
+	assert.ok(site.store.media[u.mediaId], "the sweep never deletes a used upload's file");
+});
+
 test("a storage failure during the POST rejects the upload instead of leaving it stuck", async () => {
 	const site = makeSite();
 	const png = FILES["image/png"];
@@ -435,34 +386,33 @@ test("a storage failure during the POST rejects the upload instead of leaving it
 	site.store.failUpload = true;
 	await rejects(site.post(u.uploadUrl, png), "STORAGE_FAILED", 500);
 	assert.equal(site.store.kv.get(`upload:${u.uploadId}`).value.status, "rejected");
-	const r = await site.call("import-uploaded", { uploadId: u.uploadId });
-	assert.equal(r.error, "UPLOAD_REJECTED");
+	assert.equal((await site.call("import-uploaded", { uploadId: u.uploadId })).error, "UPLOAD_REJECTED");
 });
 
 test("a failure after an in-place replace does not let the upload be used again", async () => {
-	const site = makeSite({ entryData: { cover: { id: "OLD", provider: "local" } }, media: { OLD: { id: "OLD", mimeType: "image/png", filename: "old.png" } } });
+	const site = makeSite(withOld());
 	const u = await uploaded(site);
+	site.store.usage.OLD = [{ collection: "articles", contentId: "E1" }];
 	site.store.failUpdate = true; // refreshing the entries' copies fails after the bytes were replaced
-	await assert.rejects(site.call("place-uploaded", { uploadId: u.uploadId, collection: "articles", id: "E1", overwrite: true }));
+	await assert.rejects(site.call("replace-media", { mediaId: "OLD", uploadId: u.uploadId }));
 	assert.equal(site.store.replaced.length, 1);
 	assert.equal(site.store.kv.get(`upload:${u.uploadId}`).value.status, "used");
 	assert.ok(site.store.deleted.includes(u.mediaId), "the upload's own copy is dropped");
 	site.store.failUpdate = false;
-	const r = await site.call("place-uploaded", { uploadId: u.uploadId, collection: "articles", id: "E1", overwrite: true });
-	assert.equal(r.error, "UPLOAD_USED");
+	assert.equal((await site.call("replace-media", { mediaId: "OLD", uploadId: u.uploadId })).error, "UPLOAD_USED");
 	assert.equal(site.store.replaced.length, 1);
 });
 
 test("a refused in-place replace hands the upload back", async () => {
-	const site = makeSite({ entryData: { cover: { id: "OLD", provider: "local" } }, media: { OLD: { id: "OLD", mimeType: "image/png", filename: "old.png" } } });
+	const site = makeSite(withOld());
 	const u = await uploaded(site);
 	site.store.failReplace = true;
-	let r = await site.call("place-uploaded", { uploadId: u.uploadId, collection: "articles", id: "E1", overwrite: true });
+	let r = await site.call("replace-media", { mediaId: "OLD", uploadId: u.uploadId });
 	assert.equal(r.error, "REPLACE_FAILED");
 	assert.equal(site.store.kv.get(`upload:${u.uploadId}`).value.status, "uploaded");
 	site.store.failReplace = false;
-	r = await site.call("place-uploaded", { uploadId: u.uploadId, collection: "articles", id: "E1", overwrite: true });
-	assert.equal(r.mode, "replaced");
+	r = await site.call("replace-media", { mediaId: "OLD", uploadId: u.uploadId });
+	assert.equal(r.ok, true, JSON.stringify(r));
 });
 
 test("without media delete, expired upload records are kept", async () => {
@@ -487,8 +437,30 @@ test("Import_Uploaded reports missing media access as such", async () => {
 	assert.equal(r.error, "MEDIA_UNAVAILABLE");
 });
 
-test("Upload_Url refuses a filename that is only an extension", async () => {
+test("Upload_Url validates its input and needs a user", async () => {
 	const site = makeSite();
-	const r = await site.call("upload-url", { filename: ".png", contentType: "image/png", size: 10 });
-	assert.equal(r.error, "INVALID_INPUT");
+	for (const input of [
+		{ filename: "a.gif", contentType: "image/gif", size: 10 },
+		{ filename: "noext", contentType: "image/png", size: 10 },
+		{ filename: ".png", contentType: "image/png", size: 10 },
+		{ filename: "a.png", contentType: "image/png", size: 8 * 1024 * 1024 + 1 },
+	]) {
+		assert.equal((await site.call("upload-url", input)).error, "INVALID_INPUT", JSON.stringify(input));
+	}
+	assert.equal((await site.call("upload-url", { filename: "a.png", contentType: "image/png", size: 10 }, null)).error, "NO_USER");
+});
+
+test("the plugin declares the upload route public and byte-bodied, and the tool set", () => {
+	const { plugin } = makeSite();
+	assert.equal(plugin.routes.upload.public, true);
+	assert.deepEqual(plugin.routes.upload.request, { body: "bytes", maxBytes: 8 * 1024 * 1024, headers: ["content-type"] });
+	assert.deepEqual(Object.keys(plugin.mcp.tools).sort(), [
+		"Import_From_Url",
+		"Import_Uploaded",
+		"Place_Media",
+		"Replace_Media",
+		"Source_Get",
+		"Source_Set",
+		"Upload_Url",
+	]);
 });
