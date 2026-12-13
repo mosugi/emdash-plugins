@@ -12,6 +12,12 @@
  *   "Replace image" in the admin) and the copies of its metadata stored inside
  *   entries are refreshed, and a file of another type is added as new media
  *   for this entry only.
+ * - `external-media__Upload_Url`, then `external-media__Place_Uploaded` /
+ *   `external-media__Import_Uploaded`: the same, for a file the caller has
+ *   rather than a URL. Upload_Url issues a one-time URL on the site's own
+ *   origin; the caller POSTs the raw bytes there (no base64 in tool
+ *   arguments), which adds them to the media library as they are, and then
+ *   places or imports that upload by its id.
  * - `external-media__Source_Get` / `external-media__Source_Set`: read
  *   or record where an image came from, as a URL (e.g. the Canva design's edit
  *   URL `https://www.canva.com/design/DAxxxxxxxxx/edit`). The source
@@ -31,7 +37,7 @@
  * limited to 8 MiB and to the image types below.
  */
 import { z } from "astro/zod";
-import { definePlugin } from "emdash";
+import { definePlugin, PluginRouteError } from "emdash";
 import type { PluginContext, PluginDescriptor, RouteContext } from "emdash";
 import pkg from "../package.json" with { type: "json" };
 
@@ -66,7 +72,19 @@ const IMAGE_TYPES: Record<string, string> = {
 /** Types EmDash can replace in place (see the media replace endpoint). */
 const REPLACEABLE_TYPES = new Set(["image/png", "image/jpeg", "image/webp"]);
 
+/** Also the cap on uploads: EmDash reads at most 8 MiB from a plugin route's body. */
 const MAX_BYTES = 8 * 1024 * 1024;
+
+/** Plugin KV prefix for uploads issued by Upload_Url, keyed by upload id. */
+const UPLOAD_KEY = "upload:";
+/** How long an upload URL accepts its POST. */
+const UPLOAD_URL_TTL_MS = 10 * 60 * 1000;
+/** How long an upload can be placed or imported after Upload_Url; later, the uploaded file is deleted. */
+const UPLOAD_TTL_MS = 60 * 60 * 1000;
+/** Expired uploads removed per call, so a backlog never makes one call slow. */
+const SWEEP_LIMIT = 20;
+/** Route the upload URL points at: /_emdash/api/plugins/external-media/upload */
+const UPLOAD_ROUTE = "upload";
 const PAGE = 100;
 
 const sourceSchema = z
@@ -93,13 +111,47 @@ const imageInputShape = {
 
 const importInput = z.object(imageInputShape);
 
+const uploadIdSchema = z.string().min(1).max(100).describe("uploadId returned by external-media__Upload_Url, after its uploadUrl received the file.");
+
+/** Same as imageInputShape, with an upload in place of the URL. */
+const uploadedImageShape = {
+	uploadId: uploadIdSchema,
+	filename: z
+		.string()
+		.min(1)
+		.max(200)
+		.optional()
+		.describe("Accepted for symmetry with the URL tools but not used: the filename was fixed by Upload_Url."),
+	alt: imageInputShape.alt,
+	caption: imageInputShape.caption,
+	source: sourceSchema.optional(),
+};
+
+const importUploadedInput = z.object(uploadedImageShape);
+
+const uploadUrlInput = z.object({
+	filename: z
+		.string()
+		.min(1)
+		.max(200)
+		.regex(/\.[A-Za-z0-9]+$/, "Include the extension, e.g. 'diagram.png'")
+		.describe("Filename with extension, e.g. 'network-diagram.png'. The extension is set to match contentType."),
+	contentType: z.enum(["image/png", "image/jpeg", "image/webp"]).describe("Type of the file: image/png, image/jpeg or image/webp."),
+	size: z
+		.number()
+		.int()
+		.positive()
+		.max(MAX_BYTES)
+		.describe("Exact size of the file in bytes (at most 8 MiB). The upload is rejected unless the body has exactly this size."),
+});
+
 const collectionSchema = z
 	.string()
 	.min(1)
 	.describe("Collection slug of the entry, e.g. 'posts'. Read it from content_get or schema_list_collections.");
 
-const placeInput = z.object({
-	...imageInputShape,
+/** Where Place_From_Url / Place_Uploaded put the image: everything but the image itself. */
+const placeTargetShape = {
 	collection: collectionSchema,
 	id: z.string().min(1).describe("Entry ID (ULID). Slugs are not accepted; look the ID up with content_get first."),
 	field: z
@@ -129,7 +181,11 @@ const placeInput = z.object({
 		.describe(
 			"Required to change an image that is already set. Without it the call stops with EXISTS and changes nothing. Ask the user before passing true: in-place replacement cannot be undone and shows on published pages at once.",
 		),
-});
+};
+
+const placeInput = z.object({ ...imageInputShape, ...placeTargetShape });
+
+const placeUploadedInput = z.object({ ...uploadedImageShape, ...placeTargetShape });
 
 const sourceGetInput = z.object({
 	mediaId: z.string().min(1).optional().describe("Media id. Or give collection and id (and field or blockKey) to look it up from an entry."),
@@ -195,6 +251,19 @@ const placeOutput = z.object({
 });
 
 const sourceOutput = z.object({ ...errorFields, mediaId: z.string().optional(), source: z.string().nullable().optional() });
+
+const uploadUrlOutput = z.object({
+	...errorFields,
+	uploadUrl: z.string().optional(),
+	uploadId: z.string().optional(),
+	/** The POST must arrive before this. */
+	expiresAt: z.string().optional(),
+	/** Place_Uploaded / Import_Uploaded must be called before this; after it the uploaded file is deleted. */
+	placeBy: z.string().optional(),
+	method: z.literal("POST").optional(),
+	headers: z.record(z.string(), z.string()).optional(),
+	maxBytes: z.number().optional(),
+});
 
 type Failure = {
 	ok: false;
@@ -407,23 +476,27 @@ async function fileInFolder(
 	}
 }
 
-/** Register downloaded bytes as a new media item. */
-async function addMedia(
-	ctx: RouteContext,
-	file: Downloaded,
-	input: z.infer<typeof importInput>,
-	filing: Filing,
-): Promise<ImportedImage | Failure> {
-	if (!ctx.media?.upload) return fail("MEDIA_UNAVAILABLE", "Media upload is not available on this site");
-	const filename = resolveFilename(input.filename, file.url, file.ext);
-	const uploaded = await ctx.media.upload(filename, file.mimeType, file.bytes);
+/** Alt text, caption and source for an image, as the tools take them. */
+interface MediaInput {
+	alt?: string;
+	caption?: string;
+	source?: string;
+}
 
+/**
+ * Finish a media item that is already in the library: apply alt text, caption
+ * and source, file it in the folder, and describe it in the shape the tools return.
+ */
+async function adoptMedia(
+	ctx: RouteContext,
+	uploaded: { mediaId: string; storageKey: string; url: string; filename: string; mimeType: string; size: number },
+	input: MediaInput,
+	filing: Filing,
+): Promise<ImportedImage> {
 	await applyMetadata(ctx, uploaded.mediaId, input);
 	await setSource(ctx, uploaded.mediaId, input.source);
 	const filed = await fileInFolder(ctx, filing, uploaded.mediaId);
-
-	const item = await ctx.media.get(uploaded.mediaId);
-	ctx.log.info("external-media added image", { mediaId: uploaded.mediaId, size: file.bytes.byteLength });
+	const item = await ctx.media?.get(uploaded.mediaId);
 	return {
 		...(filed?.ok ? { folderId: filed.folderId, folder: filing.folder! } : {}),
 		warnings: filed && !filed.ok ? [filed.warning] : [],
@@ -431,15 +504,69 @@ async function addMedia(
 		mediaId: uploaded.mediaId,
 		storageKey: uploaded.storageKey,
 		url: uploaded.url,
-		filename,
-		mimeType: file.mimeType,
-		size: file.bytes.byteLength,
+		filename: uploaded.filename,
+		mimeType: uploaded.mimeType,
+		size: uploaded.size,
 		width: item?.width ?? null,
 		height: item?.height ?? null,
 		alt: item?.alt ?? input.alt ?? null,
 		caption: item?.caption ?? input.caption ?? null,
 		blurhash: item?.blurhash ?? null,
 		dominantColor: item?.dominantColor ?? null,
+	};
+}
+
+/** Register downloaded bytes as a new media item. */
+async function addMedia(
+	ctx: RouteContext,
+	file: Downloaded,
+	input: MediaInput & { filename?: string },
+	filing: Filing,
+): Promise<ImportedImage | Failure> {
+	if (!ctx.media?.upload) return fail("MEDIA_UNAVAILABLE", "Media upload is not available on this site");
+	const filename = resolveFilename(input.filename, file.url, file.ext);
+	const uploaded = await ctx.media.upload(filename, file.mimeType, file.bytes);
+	const image = await adoptMedia(
+		ctx,
+		{ ...uploaded, filename, mimeType: file.mimeType, size: file.bytes.byteLength },
+		input,
+		filing,
+	);
+	ctx.log.info("external-media added image", { mediaId: uploaded.mediaId, size: file.bytes.byteLength });
+	return image;
+}
+
+/** File bytes ready to replace a media item in place. */
+interface ImageBytes {
+	ok: true;
+	bytes: ArrayBuffer;
+	mimeType: string;
+	ext: string;
+}
+
+/**
+ * Where the image of a Place or Import call comes from. The tools differ only
+ * in this: Place_From_Url downloads a URL, Place_Uploaded uses a file already
+ * POSTed to an upload URL (and so already in the media library).
+ */
+interface ImageSource {
+	mimeType: string;
+	size: number;
+	/** Make the image a media item of its own, with metadata, source and folder. */
+	toMedia(input: MediaInput, filing: Filing): Promise<ImportedImage | Failure>;
+	/** The bytes, to replace another media item's file in place. */
+	read(): Promise<ImageBytes | Failure>;
+	/** The bytes replaced another media item in place; drop anything kept only for this call. */
+	consumedByReplace(): Promise<void>;
+}
+
+function downloadedSource(ctx: RouteContext, file: Downloaded, filename: string | undefined): ImageSource {
+	return {
+		mimeType: file.mimeType,
+		size: file.bytes.byteLength,
+		toMedia: (input, filing) => addMedia(ctx, file, { ...input, filename }, filing),
+		read: async () => ({ ok: true, bytes: file.bytes, mimeType: file.mimeType, ext: file.ext }),
+		consumedByReplace: async () => {},
 	};
 }
 
@@ -531,7 +658,7 @@ async function replaceInPlace(
 	self: Fetcher,
 	headers: Headers,
 	mediaId: string,
-	file: Downloaded,
+	file: ImageBytes,
 ): Promise<{ ok: true; width: number; height: number; storageKey: string | null } | Failure> {
 	if (!REPLACEABLE_TYPES.has(file.mimeType)) {
 		return fail("UNSUPPORTED_TYPE", `EmDash can replace only PNG, JPEG or WebP in place, got ${file.mimeType}`);
@@ -809,6 +936,309 @@ async function syncEntries(ctx: RouteContext, refs: EntryRef[], media: MediaItem
 
 
 // ---------------------------------------------------------------------------
+// Uploads: Upload_Url issues a one-time URL on the site's origin; a POST of
+// the raw bytes to it adds them to the media library unchanged (the "uploaded,
+// not placed" state); Place_Uploaded / Import_Uploaded then take it over.
+// The record lives in plugin KV under `upload:<uploadId>`; only a hash of the
+// URL's token is stored.
+// ---------------------------------------------------------------------------
+
+type UploadStatus = "issued" | "receiving" | "uploaded" | "claimed" | "used" | "rejected";
+
+interface UploadRecord {
+	userId: string;
+	tokenHash: string;
+	filename: string;
+	contentType: string;
+	size: number;
+	issuedAt: string;
+	urlExpiresAt: string;
+	expiresAt: string;
+	status: UploadStatus;
+	mediaId?: string;
+	storageKey?: string;
+	url?: string;
+}
+
+/** The image type the bytes start with (PNG, JPEG or WebP), regardless of what the sender claims. */
+export function sniffImageType(bytes: Uint8Array): string | null {
+	const b = bytes;
+	if (b.length >= 8 && b[0] === 0x89 && b[1] === 0x50 && b[2] === 0x4e && b[3] === 0x47 && b[4] === 0x0d && b[5] === 0x0a && b[6] === 0x1a && b[7] === 0x0a) {
+		return "image/png";
+	}
+	if (b.length >= 3 && b[0] === 0xff && b[1] === 0xd8 && b[2] === 0xff) return "image/jpeg";
+	if (
+		b.length >= 12 &&
+		String.fromCharCode(b[0]!, b[1]!, b[2]!, b[3]!) === "RIFF" &&
+		String.fromCharCode(b[8]!, b[9]!, b[10]!, b[11]!) === "WEBP"
+	) {
+		return "image/webp";
+	}
+	return null;
+}
+
+function base64url(bytes: Uint8Array): string {
+	let binary = "";
+	for (const b of bytes) binary += String.fromCharCode(b);
+	return btoa(binary).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+}
+
+function randomToken(byteLength: number): string {
+	return base64url(crypto.getRandomValues(new Uint8Array(byteLength)));
+}
+
+async function sha256(text: string): Promise<string> {
+	const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(text));
+	return base64url(new Uint8Array(digest));
+}
+
+/** Compare two equal-length strings without stopping at the first difference. */
+function sameString(a: string, b: string): boolean {
+	if (a.length !== b.length) return false;
+	let diff = 0;
+	for (let i = 0; i < a.length; i++) diff |= a.charCodeAt(i) ^ b.charCodeAt(i);
+	return diff === 0;
+}
+
+function isUploadRecord(value: unknown): value is UploadRecord {
+	return isRecord(value) && typeof value.userId === "string" && typeof value.tokenHash === "string" && typeof value.status === "string";
+}
+
+/** Change an upload's status only if nobody else changed the record since it was read. */
+async function moveUpload(
+	ctx: PluginContext,
+	uploadId: string,
+	revision: string,
+	record: UploadRecord,
+	patch: Partial<UploadRecord>,
+): Promise<string | null> {
+	const result = await ctx.kv.compareAndSet(`${UPLOAD_KEY}${uploadId}`, revision, { ...record, ...patch });
+	return result.applied ? result.revision : null;
+}
+
+/** Delete an upload's file if it never got placed, then its record. */
+async function discardUpload(ctx: PluginContext, uploadId: string, record: UploadRecord): Promise<void> {
+	if (record.mediaId && record.status !== "used") {
+		try {
+			await ctx.media?.delete?.(record.mediaId);
+		} catch {
+			ctx.log.warn("external-media could not delete an expired upload", { uploadId, mediaId: record.mediaId });
+			return; // keep the record so a later sweep tries again
+		}
+	}
+	await ctx.kv.delete(`${UPLOAD_KEY}${uploadId}`);
+}
+
+/** Remove expired uploads: their files (if never placed) and their records. */
+async function sweepUploads(ctx: PluginContext, now = Date.now()): Promise<number> {
+	let removed = 0;
+	for (const { key, value } of await ctx.kv.list(UPLOAD_KEY)) {
+		if (removed >= SWEEP_LIMIT) break;
+		const uploadId = key.slice(UPLOAD_KEY.length);
+		if (!isUploadRecord(value)) {
+			await ctx.kv.delete(key);
+			removed += 1;
+			continue;
+		}
+		// A claimed upload is being placed right now; give it the URL lifetime again before treating it as abandoned.
+		const grace = value.status === "claimed" ? UPLOAD_URL_TTL_MS : 0;
+		if (Date.parse(value.expiresAt) + grace > now) continue;
+		await discardUpload(ctx, uploadId, value);
+		removed += 1;
+	}
+	return removed;
+}
+
+async function sweepQuietly(ctx: PluginContext): Promise<void> {
+	try {
+		await sweepUploads(ctx);
+	} catch {
+		ctx.log.warn("external-media could not sweep expired uploads");
+	}
+}
+
+/** Public origin of the site, for the upload URL. */
+function siteOrigin(ctx: RouteContext): string {
+	const configured = ctx.site?.url;
+	if (configured) {
+		try {
+			return new URL(configured).origin;
+		} catch {
+			// fall through to the request
+		}
+	}
+	return new URL(ctx.request.url).origin;
+}
+
+/** Issue an upload for the calling user. */
+async function issueUpload(ctx: RouteContext, input: z.infer<typeof uploadUrlInput>) {
+	const userId = ctx.user?.id;
+	if (!userId) return fail("NO_USER", "Upload_Url needs a signed-in user; this token is not bound to one");
+	if (!ctx.media?.upload) return fail("MEDIA_UNAVAILABLE", "Media upload is not available on this site");
+	await sweepQuietly(ctx);
+
+	const uploadId = randomToken(16);
+	const token = randomToken(32);
+	const now = Date.now();
+	const ext = IMAGE_TYPES[input.contentType]!;
+	const record: UploadRecord = {
+		userId,
+		tokenHash: await sha256(token),
+		filename: resolveFilename(input.filename, new URL("https://upload.invalid/"), ext),
+		contentType: input.contentType,
+		size: input.size,
+		issuedAt: new Date(now).toISOString(),
+		urlExpiresAt: new Date(now + UPLOAD_URL_TTL_MS).toISOString(),
+		expiresAt: new Date(now + UPLOAD_TTL_MS).toISOString(),
+		status: "issued",
+	};
+	await ctx.kv.set(`${UPLOAD_KEY}${uploadId}`, record);
+
+	const uploadUrl = new URL(`/_emdash/api/plugins/${PLUGIN_ID}/${UPLOAD_ROUTE}`, siteOrigin(ctx));
+	uploadUrl.searchParams.set("id", uploadId);
+	uploadUrl.searchParams.set("t", token);
+	return {
+		ok: true,
+		uploadUrl: uploadUrl.href,
+		uploadId,
+		expiresAt: record.urlExpiresAt,
+		placeBy: record.expiresAt,
+		method: "POST" as const,
+		headers: { "Content-Type": "application/octet-stream" },
+		maxBytes: MAX_BYTES,
+	};
+}
+
+function reject(code: string, message: string, status: number): never {
+	throw new PluginRouteError(code, message, status);
+}
+
+/**
+ * The public upload route: check the URL's token and the body against what
+ * Upload_Url declared, then add the bytes to the media library unchanged.
+ * Errors are HTTP errors (curl -f fails on them).
+ */
+async function receiveUpload(ctx: RouteContext) {
+	const url = new URL(ctx.request.url);
+	const uploadId = url.searchParams.get("id") ?? "";
+	const token = url.searchParams.get("t") ?? "";
+	if (!uploadId || !token) reject("INVALID_UPLOAD_URL", "The upload URL is incomplete", 400);
+
+	const key = `${UPLOAD_KEY}${uploadId}`;
+	const stored = await ctx.kv.getVersioned<UploadRecord>(key);
+	// Unknown id and wrong token look the same, so the response tells nothing about which ids exist.
+	if (!stored || !isUploadRecord(stored.value) || !sameString(await sha256(token), stored.value.tokenHash)) {
+		reject("INVALID_UPLOAD_URL", "The upload URL is not valid", 403);
+	}
+	const record = stored.value;
+	if (record.status !== "issued") reject("UPLOAD_URL_USED", "This upload URL has already been used", 409);
+	if (Date.now() > Date.parse(record.urlExpiresAt)) reject("UPLOAD_URL_EXPIRED", "This upload URL has expired; call Upload_Url again", 410);
+
+	// Spend the URL before reading anything else, so it works once even when two POSTs race.
+	const receiving = await moveUpload(ctx, uploadId, stored.revision, record, { status: "receiving" });
+	if (receiving === null) reject("UPLOAD_URL_USED", "This upload URL has already been used", 409);
+
+	const failWith = async (code: string, message: string, status: number): Promise<never> => {
+		await ctx.kv.set(key, { ...record, status: "rejected" });
+		reject(code, `${message}. The URL is now spent; call Upload_Url again`, status);
+	};
+
+	const contentType = (ctx.request.headers.get("content-type") ?? "").split(";")[0]!.trim().toLowerCase();
+	if (contentType !== "application/octet-stream") {
+		await failWith("UNSUPPORTED_MEDIA_TYPE", `Send the raw file with Content-Type: application/octet-stream (got ${contentType || "none"}); multipart and base64 bodies are not accepted`, 415);
+	}
+	const body = ctx.input instanceof Uint8Array ? ctx.input : null;
+	if (!body || body.byteLength === 0) await failWith("EMPTY_FILE", "The request has no body", 400);
+	if (body!.byteLength !== record.size) {
+		await failWith("SIZE_MISMATCH", `The body is ${body!.byteLength} bytes; Upload_Url declared ${record.size}`, 400);
+	}
+	const sniffed = sniffImageType(body!);
+	if (sniffed !== record.contentType) {
+		await failWith("TYPE_MISMATCH", `The file is ${sniffed ?? "not a PNG, JPEG or WebP image"}; Upload_Url declared ${record.contentType}`, 400);
+	}
+	if (!ctx.media?.upload) return await failWith("MEDIA_UNAVAILABLE", "Media upload is not available on this site", 500);
+
+	// Stored exactly as received: no re-encoding, so metadata chunks (e.g. draw.io's) survive.
+	const bytes = body!.buffer.slice(body!.byteOffset, body!.byteOffset + body!.byteLength) as ArrayBuffer;
+	const uploaded = await ctx.media.upload(record.filename, record.contentType, bytes);
+	await ctx.kv.set(key, { ...record, status: "uploaded", mediaId: uploaded.mediaId, storageKey: uploaded.storageKey, url: uploaded.url });
+	ctx.log.info("external-media received upload", { uploadId, mediaId: uploaded.mediaId, size: body!.byteLength });
+	return { ok: true, uploadId, status: "uploaded", size: body!.byteLength, mimeType: record.contentType };
+}
+
+/** An upload claimed for one Place or Import call. Call `finish` on success, `release` otherwise. */
+interface ClaimedUpload {
+	source: ImageSource;
+	finish(): Promise<void>;
+	release(): Promise<void>;
+}
+
+/**
+ * Take an uploaded file for the calling user. Fails for another user's upload,
+ * one not POSTed yet, one already used and one past its placeBy time.
+ */
+async function claimUpload(ctx: RouteContext, uploadId: string): Promise<ClaimedUpload | Failure> {
+	const key = `${UPLOAD_KEY}${uploadId}`;
+	const stored = await ctx.kv.getVersioned<UploadRecord>(key);
+	const record = stored && isUploadRecord(stored.value) ? stored.value : null;
+	// Another user's upload reads as unknown, like a missing one.
+	if (!stored || !record || !ctx.user?.id || record.userId !== ctx.user.id) {
+		return fail("UPLOAD_NOT_FOUND", `No upload ${uploadId} for this user`);
+	}
+	if (Date.now() > Date.parse(record.expiresAt)) return fail("UPLOAD_EXPIRED", `Upload ${uploadId} has expired; call Upload_Url again`);
+	switch (record.status) {
+		case "issued":
+		case "receiving":
+			return fail("NOT_UPLOADED", `Nothing has been uploaded to ${uploadId} yet; POST the file to its uploadUrl first`);
+		case "rejected":
+			return fail("UPLOAD_REJECTED", `The upload to ${uploadId} was rejected; call Upload_Url again`);
+		case "claimed":
+			return fail("UPLOAD_IN_USE", `Upload ${uploadId} is being used by another call`);
+		case "used":
+			return fail("UPLOAD_USED", `Upload ${uploadId} has already been used`);
+	}
+	if (!record.mediaId || !record.storageKey || !record.url) return fail("UPLOAD_NOT_FOUND", `Upload ${uploadId} has no file`);
+	if (!(await ctx.media?.get(record.mediaId))) return fail("UPLOAD_NOT_FOUND", `The file of upload ${uploadId} is no longer in the media library`);
+
+	const claimed = await moveUpload(ctx, uploadId, stored.revision, record, { status: "claimed" });
+	if (claimed === null) return fail("UPLOAD_IN_USE", `Upload ${uploadId} is being used by another call`);
+
+	const mediaId = record.mediaId;
+	const upload = { mediaId, storageKey: record.storageKey, url: record.url, filename: record.filename, mimeType: record.contentType, size: record.size };
+	let replaced = false;
+	return {
+		source: {
+			mimeType: record.contentType,
+			size: record.size,
+			toMedia: async (input, filing) => adoptMedia(ctx, upload, input, filing),
+			read: async () => {
+				if (!ctx.media?.readBytes) return fail("MEDIA_UNAVAILABLE", "Reading media bytes is not available on this site");
+				const file = await ctx.media.readBytes(mediaId, { maxBytes: MAX_BYTES });
+				const bytes = file.bytes.buffer.slice(file.bytes.byteOffset, file.bytes.byteOffset + file.bytes.byteLength) as ArrayBuffer;
+				return { ok: true, bytes, mimeType: record.contentType, ext: IMAGE_TYPES[record.contentType]! };
+			},
+			consumedByReplace: async () => {
+				replaced = true;
+			},
+		},
+		finish: async () => {
+			// The bytes now live in the replaced media item; the upload's own copy is no longer needed.
+			if (replaced) {
+				try {
+					await ctx.media?.delete?.(mediaId);
+				} catch {
+					ctx.log.warn("external-media could not delete a replaced upload", { uploadId, mediaId });
+				}
+			}
+			await ctx.kv.set(key, { ...record, status: "used" });
+		},
+		release: async () => {
+			await ctx.kv.set(key, { ...record, status: "uploaded" });
+		},
+	};
+}
+
+// ---------------------------------------------------------------------------
 // Admin UI: a "外部メディア" panel in the entry editor's settings sidebar that
 // lists the entry's images with where they came from and a link to edit the
 // original (e.g. the Canva design) in a new tab.
@@ -890,6 +1320,194 @@ async function editorPanelBlocks(ctx: RouteContext): Promise<Block[]> {
 	return blocks;
 }
 
+/** Options shared by the Place tools. */
+interface PlaceOptions {
+	filing: () => Promise<Filing>;
+	selfFetcher?: Fetcher | null;
+}
+
+type PlaceTarget = z.infer<typeof placeInput> | z.infer<typeof placeUploadedInput>;
+
+/**
+ * Put an image into an entry: Place_From_Url and Place_Uploaded. They differ
+ * only in where the image comes from (`acquire`), which is called once the
+ * target is known to be valid and, when it has an image, `overwrite` is set.
+ */
+async function placeImage(
+	ctx: RouteContext,
+	input: PlaceTarget,
+	acquire: () => Promise<{ ok: true; source: ImageSource } | Failure>,
+	options: PlaceOptions,
+): Promise<PlaceResult> {
+	if (!ctx.content?.update || !ctx.schema || !ctx.media) {
+		return fail("CONTENT_UNAVAILABLE", "Content or media access is not available");
+	}
+	const targets = [input.blockKey, input.insertAfter, input.insertAt].filter((v) => v !== undefined);
+	if (targets.length > 1) return fail("INVALID_INPUT", "Give only one of blockKey, insertAfter and insertAt");
+	const inBody = targets.length === 1;
+
+	// Validate the target before downloading so a bad request changes nothing.
+	const resolved = await resolveField(ctx, input.collection, input.field, inBody ? "portableText" : "image");
+	if (!resolved.ok) return resolved;
+	const field = resolved.field;
+	const entry: ContentItem | null = await ctx.content.get(input.collection, input.id);
+	if (!entry) return fail("NOT_FOUND", `Entry ${input.id} not found in ${input.collection}`);
+
+	// In collections with revisions, edits live in the draft revision until publish.
+	const entryData = await editableData(ctx, input.collection, entry);
+	if (!entryData) return fail("DRAFT_UNREADABLE", `Could not read the draft of ${input.collection}/${entry.id}`);
+	const blocks = Array.isArray(entryData[field]) ? [...(entryData[field] as unknown[])] : [];
+
+	// Insert a new image block into a Portable Text field.
+	if (input.insertAfter !== undefined || input.insertAt !== undefined) {
+		let at = input.insertAt === "start" ? 0 : blocks.length;
+		if (input.insertAfter !== undefined) {
+			const index = blocks.findIndex((b) => isRecord(b) && b._key === input.insertAfter);
+			if (index < 0) return fail("BLOCK_NOT_FOUND", `No block with _key ${input.insertAfter} in ${field}`);
+			at = index + 1;
+		}
+		const file = await acquire();
+		if (!file.ok) return file;
+		const image = await file.source.toMedia(input, await options.filing());
+		if (!image.ok) return image;
+		const blockKey = newBlockKey();
+		blocks.splice(at, 0, imageBlockValue({ _key: blockKey }, image));
+		const updated = await ctx.content.update(input.collection, entry.id, { [field]: blocks });
+		return {
+			ok: true,
+			mode: "inserted",
+			...mediaSummary(image),
+			source: input.source ?? null,
+			field,
+			blockKey,
+			entryId: updated.id,
+			entryStatus: updated.status,
+		};
+	}
+
+	let current: unknown = entryData[field];
+	let blockIndex = -1;
+	if (input.blockKey) {
+		blockIndex = blocks.findIndex((b) => isRecord(b) && b._key === input.blockKey);
+		const block = blocks[blockIndex];
+		if (!isRecord(block) || block._type !== "image") {
+			return fail("BLOCK_NOT_FOUND", `No image block with _key ${input.blockKey} in ${field}`);
+		}
+		current = block;
+	}
+	const mediaId = referencedMediaId(current);
+	const existing = mediaId ? await ctx.media.get(mediaId) : null;
+	if (existing && !input.overwrite) {
+		return {
+			...fail("EXISTS", `${input.collection}/${entry.id} already has an image in ${field}. Pass overwrite: true to change it.`),
+			current: { mediaId: existing.id, mimeType: existing.mimeType, source: await getSource(ctx, existing.id) },
+		};
+	}
+
+	const acquired = await acquire();
+	if (!acquired.ok) return acquired;
+	const file = acquired.source;
+	const warnings: string[] = [];
+
+	/** Point the entry's field or block at `image`. Draft-aware: a published entry gets a draft change. */
+	const setOnEntry = async (image: ImportedImage) => {
+		const data: Record<string, unknown> = {};
+		if (input.blockKey) {
+			blocks[blockIndex] = imageBlockValue(blocks[blockIndex] as Record<string, unknown>, image);
+			data[field] = blocks;
+		} else data[field] = imageFieldValue(image);
+		return ctx.content!.update!(input.collection, entry.id, data);
+	};
+
+	if (existing) {
+		// Same media id where possible: every place that uses it shows the new image at once.
+		const self = options.selfFetcher ?? (await selfBinding());
+		const headers = callerAuthHeaders(ctx.request);
+		let swapReason: string | null = null;
+		if (!REPLACEABLE_TYPES.has(existing.mimeType)) swapReason = `EmDash cannot replace ${existing.mimeType} in place`;
+		else if (file.mimeType !== existing.mimeType) swapReason = `the new file is ${file.mimeType}, the current one ${existing.mimeType}`;
+		else if (!self) swapReason = "the SELF service binding is not configured";
+		else if (!headers) swapReason = "the request carries no credentials to forward";
+
+		if (!swapReason && self && headers) {
+			const bytes = await file.read();
+			if (!bytes.ok) return bytes;
+			const replaced = await replaceInPlace(ctx, self, headers, existing.id, bytes);
+			if (!replaced.ok) return replaced;
+			await file.consumedByReplace();
+			await applyMetadata(ctx, existing.id, input);
+			await setSource(ctx, existing.id, input.source);
+
+			// EmDash keeps a copy of the media metadata inside each entry; refresh them all.
+			const media = (await ctx.media.get(existing.id)) ?? existing;
+			const indexed = await usageFromIndex(ctx, self, headers, existing.id);
+			const refs = indexed ?? (await usageFromScan(ctx, existing.id));
+			refs.push({ collection: input.collection, id: entry.id });
+			const sync = await syncEntries(ctx, refs, media);
+			warnings.push(...sync.warnings);
+			const after = await ctx.content.get(input.collection, entry.id);
+			return {
+				ok: true,
+				mode: "replaced",
+				mediaId: existing.id,
+				storageKey: replaced.storageKey ?? undefined,
+				mimeType: file.mimeType,
+				size: file.size,
+				width: replaced.width,
+				height: replaced.height,
+				source: await getSource(ctx, existing.id),
+				field,
+				...(input.blockKey ? { blockKey: input.blockKey } : {}),
+				entryId: entry.id,
+				entryStatus: after?.status ?? entry.status,
+				usageLookup: indexed ? "index" : "scan",
+				copiesUpdated: sync.updated,
+				copiesSkippedPublished: sync.skipped,
+				...(warnings.length ? { warnings } : {}),
+			};
+		}
+
+		// Not replaceable in place: add the file as new media and point this entry at it.
+		const image = await file.toMedia(input, await options.filing());
+		if (!image.ok) return image;
+		const updated = await setOnEntry(image);
+		warnings.push(
+			`added as new media because ${swapReason}; only this entry now uses it, and ${existing.id} stays in the media library for other entries that use it`,
+			...image.warnings,
+		);
+		return {
+			ok: true,
+			mode: "swapped",
+			...mediaSummary(image),
+			source: input.source ?? null,
+			field,
+			...(input.blockKey ? { blockKey: input.blockKey } : {}),
+			previousMediaId: existing.id,
+			entryId: updated.id,
+			entryStatus: updated.status,
+			warnings,
+		};
+	}
+
+	// Nothing to replace: add the image and set it on the entry.
+	if (mediaId) warnings.push(`current media ${mediaId} no longer exists; added a new image`);
+	const image = await file.toMedia(input, await options.filing());
+	if (!image.ok) return image;
+	warnings.push(...image.warnings);
+	const updated = await setOnEntry(image);
+	return {
+		ok: true,
+		mode: "added",
+		...mediaSummary(image),
+		source: input.source ?? null,
+		field,
+		...(input.blockKey ? { blockKey: input.blockKey } : {}),
+		entryId: updated.id,
+		entryStatus: updated.status,
+		...(warnings.length ? { warnings } : {}),
+	};
+}
+
 export function createPlugin(options: MediaImportOptions = {}, deps: { selfFetcher?: Fetcher } = {}) {
 	const allowedHosts = options.allowedHosts?.length ? options.allowedHosts : DEFAULT_ALLOWED_HOSTS;
 	const folder = options.folder === false ? null : options.folder?.trim() || DEFAULT_FOLDER;
@@ -897,6 +1515,7 @@ export function createPlugin(options: MediaImportOptions = {}, deps: { selfFetch
 		folder,
 		self: folder ? (deps.selfFetcher !== undefined ? deps.selfFetcher : await selfBinding()) : null,
 	});
+	const placeOptions: PlaceOptions = { filing, selfFetcher: deps.selfFetcher };
 
 	return definePlugin({
 		id: PLUGIN_ID,
@@ -905,6 +1524,7 @@ export function createPlugin(options: MediaImportOptions = {}, deps: { selfFetch
 			"network:request",
 			"media:write",
 			"media:metadata:write",
+			"media:bytes:read",
 			"content:write",
 			"content:revisions:read",
 			"schema:read",
@@ -944,169 +1564,90 @@ export function createPlugin(options: MediaImportOptions = {}, deps: { selfFetch
 					const parsed = placeInput.safeParse(ctx.input);
 					if (!parsed.success) return fail("INVALID_INPUT", parsed.error.issues[0]?.message ?? "Invalid input");
 					const input = parsed.data;
-					if (!ctx.content?.update || !ctx.schema || !ctx.media) {
-						return fail("CONTENT_UNAVAILABLE", "Content or media access is not available");
-					}
-					const targets = [input.blockKey, input.insertAfter, input.insertAt].filter((v) => v !== undefined);
-					if (targets.length > 1) return fail("INVALID_INPUT", "Give only one of blockKey, insertAfter and insertAt");
-					const inBody = targets.length === 1;
-
-					// Validate the target before downloading so a bad request changes nothing.
-					const resolved = await resolveField(ctx, input.collection, input.field, inBody ? "portableText" : "image");
-					if (!resolved.ok) return resolved;
-					const field = resolved.field;
-					const entry: ContentItem | null = await ctx.content.get(input.collection, input.id);
-					if (!entry) return fail("NOT_FOUND", `Entry ${input.id} not found in ${input.collection}`);
-
-					// In collections with revisions, edits live in the draft revision until publish.
-					const entryData = await editableData(ctx, input.collection, entry);
-					if (!entryData) return fail("DRAFT_UNREADABLE", `Could not read the draft of ${input.collection}/${entry.id}`);
-					const blocks = Array.isArray(entryData[field]) ? [...(entryData[field] as unknown[])] : [];
-
-					// Insert a new image block into a Portable Text field.
-					if (input.insertAfter !== undefined || input.insertAt !== undefined) {
-						let at = input.insertAt === "start" ? 0 : blocks.length;
-						if (input.insertAfter !== undefined) {
-							const index = blocks.findIndex((b) => isRecord(b) && b._key === input.insertAfter);
-							if (index < 0) return fail("BLOCK_NOT_FOUND", `No block with _key ${input.insertAfter} in ${field}`);
-							at = index + 1;
+					return placeImage(
+						ctx,
+						input,
+						async () => {
+							const file = await download(ctx, input.url, allowedHosts);
+							return file.ok ? { ok: true, source: downloadedSource(ctx, file, input.filename) } : file;
+						},
+						placeOptions,
+					);
+				},
+			},
+			"upload-url": {
+				methods: ["POST"],
+				request: { body: "json" },
+				permission: "media:upload",
+				handler: async (ctx) => {
+					const parsed = uploadUrlInput.safeParse(ctx.input);
+					if (!parsed.success) return fail("INVALID_INPUT", parsed.error.issues[0]?.message ?? "Invalid input");
+					return issueUpload(ctx, parsed.data);
+				},
+			},
+			// Where the upload URL points. Public: the URL's own token is the authorization,
+			// so a client without the MCP credentials (e.g. curl in a sandbox) can send the file.
+			[UPLOAD_ROUTE]: {
+				methods: ["POST"],
+				public: true,
+				request: { body: "bytes", maxBytes: MAX_BYTES, headers: ["content-type"] },
+				handler: async (ctx) => receiveUpload(ctx),
+			},
+			"import-uploaded": {
+				methods: ["POST"],
+				request: { body: "json" },
+				permission: "media:upload",
+				handler: async (ctx): Promise<ImportResult> => {
+					const parsed = importUploadedInput.safeParse(ctx.input);
+					if (!parsed.success) return fail("INVALID_INPUT", parsed.error.issues[0]?.message ?? "Invalid input");
+					const input = parsed.data;
+					await sweepQuietly(ctx);
+					const upload = await claimUpload(ctx, input.uploadId);
+					if (!("source" in upload)) return upload;
+					try {
+						const image = await upload.source.toMedia(input, await filing());
+						if (!image.ok) {
+							await upload.release();
+							return image;
 						}
-						const file = await download(ctx, input.url, allowedHosts);
-						if (!file.ok) return file;
-						const image = await addMedia(ctx, file, input, await filing());
-						if (!image.ok) return image;
-						const blockKey = newBlockKey();
-						blocks.splice(at, 0, imageBlockValue({ _key: blockKey }, image));
-						const updated = await ctx.content.update(input.collection, entry.id, { [field]: blocks });
-						return {
-							ok: true,
-							mode: "inserted",
-							...mediaSummary(image),
-							source: input.source ?? null,
-							field,
-							blockKey,
-							entryId: updated.id,
-							entryStatus: updated.status,
-						};
+						await upload.finish();
+						return { ok: true, ...mediaSummary(image), source: input.source ?? null };
+					} catch (error) {
+						await upload.release();
+						throw error;
 					}
-
-					let current: unknown = entryData[field];
-					let blockIndex = -1;
-					if (input.blockKey) {
-						blockIndex = blocks.findIndex((b) => isRecord(b) && b._key === input.blockKey);
-						const block = blocks[blockIndex];
-						if (!isRecord(block) || block._type !== "image") {
-							return fail("BLOCK_NOT_FOUND", `No image block with _key ${input.blockKey} in ${field}`);
-						}
-						current = block;
-					}
-					const mediaId = referencedMediaId(current);
-					const existing = mediaId ? await ctx.media.get(mediaId) : null;
-					if (existing && !input.overwrite) {
-						return {
-							...fail("EXISTS", `${input.collection}/${entry.id} already has an image in ${field}. Pass overwrite: true to change it.`),
-							current: { mediaId: existing.id, mimeType: existing.mimeType, source: await getSource(ctx, existing.id) },
-						};
-					}
-
-					const file = await download(ctx, input.url, allowedHosts);
-					if (!file.ok) return file;
-					const warnings: string[] = [];
-
-					/** Point the entry's field or block at `image`. Draft-aware: a published entry gets a draft change. */
-					const setOnEntry = async (image: ImportedImage) => {
-						const data: Record<string, unknown> = {};
-						if (input.blockKey) {
-							blocks[blockIndex] = imageBlockValue(blocks[blockIndex] as Record<string, unknown>, image);
-							data[field] = blocks;
-						} else data[field] = imageFieldValue(image);
-						return ctx.content!.update!(input.collection, entry.id, data);
-					};
-
-					if (existing) {
-						// Same media id where possible: every place that uses it shows the new image at once.
-						const self = deps.selfFetcher ?? (await selfBinding());
-						const headers = callerAuthHeaders(ctx.request);
-						let swapReason: string | null = null;
-						if (!REPLACEABLE_TYPES.has(existing.mimeType)) swapReason = `EmDash cannot replace ${existing.mimeType} in place`;
-						else if (file.mimeType !== existing.mimeType) swapReason = `the new file is ${file.mimeType}, the current one ${existing.mimeType}`;
-						else if (!self) swapReason = "the SELF service binding is not configured";
-						else if (!headers) swapReason = "the request carries no credentials to forward";
-
-						if (!swapReason && self && headers) {
-							const replaced = await replaceInPlace(ctx, self, headers, existing.id, file);
-							if (!replaced.ok) return replaced;
-							await applyMetadata(ctx, existing.id, input);
-							await setSource(ctx, existing.id, input.source);
-
-							// EmDash keeps a copy of the media metadata inside each entry; refresh them all.
-							const media = (await ctx.media.get(existing.id)) ?? existing;
-							const indexed = await usageFromIndex(ctx, self, headers, existing.id);
-							const refs = indexed ?? (await usageFromScan(ctx, existing.id));
-							refs.push({ collection: input.collection, id: entry.id });
-							const sync = await syncEntries(ctx, refs, media);
-							warnings.push(...sync.warnings);
-							const after = await ctx.content.get(input.collection, entry.id);
-							return {
-								ok: true,
-								mode: "replaced",
-								mediaId: existing.id,
-								storageKey: replaced.storageKey ?? undefined,
-								mimeType: file.mimeType,
-								size: file.bytes.byteLength,
-								width: replaced.width,
-								height: replaced.height,
-								source: await getSource(ctx, existing.id),
-								field,
-								...(input.blockKey ? { blockKey: input.blockKey } : {}),
-								entryId: entry.id,
-								entryStatus: after?.status ?? entry.status,
-								usageLookup: indexed ? "index" : "scan",
-								copiesUpdated: sync.updated,
-								copiesSkippedPublished: sync.skipped,
-								...(warnings.length ? { warnings } : {}),
-							};
-						}
-
-						// Not replaceable in place: add the file as new media and point this entry at it.
-						const image = await addMedia(ctx, file, input, await filing());
-						if (!image.ok) return image;
-						const updated = await setOnEntry(image);
-						warnings.push(
-							`added as new media because ${swapReason}; only this entry now uses it, and ${existing.id} stays in the media library for other entries that use it`,
-							...image.warnings,
+				},
+			},
+			"place-uploaded": {
+				methods: ["POST"],
+				request: { body: "json" },
+				permission: "content:edit_any",
+				handler: async (ctx): Promise<PlaceResult> => {
+					const parsed = placeUploadedInput.safeParse(ctx.input);
+					if (!parsed.success) return fail("INVALID_INPUT", parsed.error.issues[0]?.message ?? "Invalid input");
+					const input = parsed.data;
+					await sweepQuietly(ctx);
+					let upload: ClaimedUpload | null = null;
+					try {
+						const result = await placeImage(
+							ctx,
+							input,
+							async () => {
+								const claimed = await claimUpload(ctx, input.uploadId);
+								if (!("source" in claimed)) return claimed;
+								upload = claimed;
+								return { ok: true, source: claimed.source };
+							},
+							placeOptions,
 						);
-						return {
-							ok: true,
-							mode: "swapped",
-							...mediaSummary(image),
-							source: input.source ?? null,
-							field,
-							...(input.blockKey ? { blockKey: input.blockKey } : {}),
-							previousMediaId: existing.id,
-							entryId: updated.id,
-							entryStatus: updated.status,
-							warnings,
-						};
+						const claimed = upload as ClaimedUpload | null;
+						if (claimed) await (result.ok ? claimed.finish() : claimed.release());
+						return result;
+					} catch (error) {
+						const claimed = upload as ClaimedUpload | null;
+						if (claimed) await claimed.release();
+						throw error;
 					}
-
-					// Nothing to replace: add the image and set it on the entry.
-					if (mediaId) warnings.push(`current media ${mediaId} no longer exists; added a new image`);
-					const image = await addMedia(ctx, file, input, await filing());
-					if (!image.ok) return image;
-					warnings.push(...image.warnings);
-					const updated = await setOnEntry(image);
-					return {
-						ok: true,
-						mode: "added",
-						...mediaSummary(image),
-						source: input.source ?? null,
-						field,
-						...(input.blockKey ? { blockKey: input.blockKey } : {}),
-						entryId: updated.id,
-						entryStatus: updated.status,
-						...(warnings.length ? { warnings } : {}),
-					};
 				},
 			},
 			"source-get": {
@@ -1167,6 +1708,30 @@ export function createPlugin(options: MediaImportOptions = {}, deps: { selfFetch
 					input: placeInput,
 					output: placeOutput,
 					destructive: true,
+				},
+				Upload_Url: {
+					description:
+						"Get a one-time URL to send an image file you have locally (e.g. a PNG exported from draw.io) to the site, without base64 and without a public URL. Give filename (with extension), contentType (image/png, image/jpeg or image/webp) and the exact size in bytes (at most 8 MiB). Then POST the raw file to uploadUrl within 10 minutes, with Content-Type: application/octet-stream, e.g. `curl -fsS -X POST -H 'Content-Type: application/octet-stream' --data-binary @diagram.png \"$uploadUrl\"`. The bytes are stored exactly as sent (no re-encoding), so embedded data such as draw.io's diagram survives. The file is then in the media library but not yet placed: call external-media__Place_Uploaded or external-media__Import_Uploaded with uploadId before placeBy (1 hour), or it is deleted. The URL works once, for the user who asked for it. The uploadUrl is on the site's own domain; a sandbox with a network allowlist must allow that domain.",
+					route: "upload-url",
+					input: uploadUrlInput,
+					output: uploadUrlOutput,
+					destructive: false,
+				},
+				Place_Uploaded: {
+					description:
+						"Same as external-media__Place_From_Url, for a file sent through external-media__Upload_Url: pass uploadId instead of url. Puts the image into an entry: an image field, an image block in a Portable Text field (blockKey), or a new image block inserted into one (insertAfter a block's _key, or insertAt start / end). A target that already has an image is changed only with overwrite: true, otherwise the call returns EXISTS and the upload stays available; ask the user before overwriting. With overwrite, a file of the same type (PNG, JPEG or WebP) replaces the media in place, keeping its id: this cannot be undone and every page using it, published ones included, shows the new image at once. A file of another type becomes new media and only this entry is pointed at it (mode 'swapped'). Pass source to record where the image came from (e.g. the draw.io file's URL). Each upload can be used once.",
+					route: "place-uploaded",
+					input: placeUploadedInput,
+					output: placeOutput,
+					destructive: true,
+				},
+				Import_Uploaded: {
+					description:
+						"Same as external-media__Import_From_Url, for a file sent through external-media__Upload_Url: pass uploadId instead of url. Keeps the uploaded file in the media library (filed in the site's external media folder) with alt, caption and source, without changing any entry. Each upload can be used once.",
+					route: "import-uploaded",
+					input: importUploadedInput,
+					output: importOutput,
+					destructive: false,
 				},
 				Source_Get: {
 					description:
