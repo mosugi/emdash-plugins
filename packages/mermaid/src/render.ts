@@ -210,20 +210,21 @@ export function renderDiagram(code: string, options: RenderOptions = {}): Render
 const ENTITIES: Record<string, string> = { "&lt;": "<", "&gt;": ">", "&quot;": '"', "&#39;": "'", "&apos;": "'", "&amp;": "&" };
 
 /**
- * The text drawn in a rendered SVG, in document order, without repeats.
+ * The text drawn in a rendered SVG, in document order, every occurrence kept
+ * (a label used twice appears twice).
  * beautiful-mermaid skips lines it cannot parse instead of failing, so this is
  * how to confirm that every node, edge label and message made it in.
  */
 export function drawnLabels(svg: string): string[] {
-	const labels = new Set<string>();
+	const labels: string[] = [];
 	for (const [, inner] of svg.matchAll(/<text\b[^>]*>([\s\S]*?)<\/text>/g)) {
 		const text = (inner ?? "")
 			.replace(/<[^>]+>/g, "")
 			.replace(/&(lt|gt|quot|#39|apos|amp);/g, (m) => ENTITIES[m] ?? m)
 			.trim();
-		if (text) labels.add(text);
+		if (text) labels.push(text);
 	}
-	return [...labels];
+	return labels;
 }
 
 /** Plain-text drawing of the diagram, for checking its shape without a browser. Null when not available. */

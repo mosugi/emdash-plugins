@@ -58,6 +58,8 @@ test("check returns ascii and warns on wide diagrams", () => {
   assert.equal(r.ok, true);
   assert.equal(typeof r.ascii, "string");
   for (const label of ["記事を書く", "図にする？", "Mermaidで描く", "公開", "する", "しない"]) assert.ok(r.labels.includes(label), label);
+  const twice = check('graph TD\n  A["同じ"] --> B["別"]\n  C["同じ"] --> B');
+  assert.equal(twice.labels.filter((l) => l === "同じ").length, 2);
   const wide = check("graph LR\n" + Array.from({ length: 12 }, (_, i) => `  N${i}["ノード${i}"] --> N${i + 1}["ノード${i + 1}"]`).join("\n"));
   assert.ok(wide.warnings?.[0]?.includes("wide"));
 });
@@ -134,4 +136,6 @@ test("block definition", () => {
   assert.equal(block.type, "mermaid");
   assert.deepEqual(block.fields.map((f) => f.action_id), ["caption", "code", "alt"]);
   assert.deepEqual(Object.keys(plugin.mcp?.tools ?? {}).sort(), ["Diagram_Check", "Diagram_Place"]);
+  assert.equal(plugin.mcp.tools.Diagram_Place.destructive, true);
+  assert.equal(plugin.mcp.tools.Diagram_Check.destructive, false);
 });

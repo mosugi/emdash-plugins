@@ -92,7 +92,7 @@ back as shown; the enrichment colours otherwise derive from `bg` and `fg`.
 ## MCP tools
 
 - **`mermaid__Diagram_Check`** `{ code }` — renders without saving. Returns
-  `diagramType`, `width`, `height`, `labels` (every text drawn, in order),
+  `diagramType`, `width`, `height`, `labels` (every text drawn, in order, repeats kept),
   `ascii` (a plain-text drawing of the layout) and `warnings` (e.g. wider than
   720px, which gets small on phones), or `UNSUPPORTED_TYPE`. The parser skips
   lines it cannot read rather than failing, so `labels` is how to tell that

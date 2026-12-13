@@ -299,7 +299,7 @@ export function createPlugin(_options: MermaidPluginOptions = {}) {
 			tools: {
 				Diagram_Check: {
 					description:
-						"Render Mermaid source the way the site will, without saving anything. Returns the diagram type, its width and height in px, labels (every text drawn, in order), a plain-text drawing of the layout (ascii, null when not available) and warnings (e.g. too wide for phones), or UNSUPPORTED_TYPE / INVALID_DIAGRAM with a message. The parser skips lines it cannot read instead of failing, so compare labels with the nodes, edge labels and messages you meant to draw: a missing one means its line has a syntax error. Use it to check and refine a diagram before mermaid__Diagram_Place.",
+						"Render Mermaid source the way the site will, without saving anything. Returns the diagram type, its width and height in px, labels (every text drawn, in order, repeats kept), a plain-text drawing of the layout (ascii, null when not available) and warnings (e.g. too wide for phones), or UNSUPPORTED_TYPE / INVALID_DIAGRAM with a message. The parser skips lines it cannot read instead of failing, so compare labels with the nodes, edge labels and messages you meant to draw: a missing one means its line has a syntax error. Use it to check and refine a diagram before mermaid__Diagram_Place.",
 					route: "diagram-check",
 					input: checkInput,
 					output: checkOutput,
@@ -311,7 +311,7 @@ export function createPlugin(_options: MermaidPluginOptions = {}) {
 					route: "diagram-place",
 					input: placeInput,
 					output: placeOutput,
-					destructive: false,
+					destructive: true,
 				},
 			},
 		},
