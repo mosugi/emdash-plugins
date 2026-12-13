@@ -1,0 +1,16 @@
+{
+  "name": "emdash-plugins",
+  "owner": {
+    "name": "mosugi"
+  },
+  "metadata": {
+    "description": "Claude skills for EmDash sites, used with the @mosugi/emdash-plugin-* packages."
+  },
+  "plugins": [
+    {
+      "name": "canva-image-to-emdash",
+      "source": "./claude-plugins/canva-image-to-emdash",
+      "description": "Canvaで画像を作ってEmDashサイトの記事に入れる（本文画像の生成・差し替え、ブランドテンプレートからのアイキャッチ作成）。external-media プラグインと組み合わせて使う。"
+    }
+  ]
+}
