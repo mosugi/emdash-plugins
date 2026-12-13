@@ -57,7 +57,7 @@ new images stay in the Main library, with a warning in the tool result):
 - With `overwrite`, a file of the same type (PNG, JPEG or WebP) replaces the media in place, keeping its id (`mode: "replaced"`). This cannot be undone, and every page using it, published ones included, shows the new image at once. The copies of the media metadata stored in entries are refreshed.
 - A file of another type, or a site without the `SELF` binding, is added as new media and only this entry is pointed at it (`mode: "swapped"`; the old media stays in the library).
 
-New images are filed in the media folder set by `folder` (default `外部メディア`, created when missing) instead of the Main library. Results include `folderId` and `folder`, or a `warnings` entry when the image stayed in the Main library.
+New images are filed in the media folder set by `folder` (default `外部メディア`, created when missing) instead of the Main library. Results include `folderId` and `folder`, or a `warnings` entry when the image stayed in the Main library. Filing runs with the caller's permissions: creating the folder and moving an image the plugin uploaded need `media:edit_any` (editors and admins), so for authors the image stays in the Main library with a warning.
 
 Downloads are limited to 8 MiB and PNG, JPEG, WebP, GIF and AVIF.
 
