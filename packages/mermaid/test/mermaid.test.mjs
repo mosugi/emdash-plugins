@@ -119,6 +119,19 @@ test("Diagram_Place updates a code block", async () => {
   assert.deepEqual(t.store.data.body[1], { _type: "code", _key: "m1", language: "mermaid", code: flow });
 });
 
+test("Diagram_Place leaves other code blocks alone unless convert", async () => {
+  const place = createPlugin().routes["diagram-place"].handler;
+  const withJs = [...body, { _type: "code", _key: "js1", language: "javascript", code: "let a = 1;", filename: "a.js" }];
+  const t = makeCtx({ collection: "posts", id: "E1", code: flow, blockKey: "js1" }, { body: withJs });
+  const r = await place(t.ctx);
+  assert.equal(r.error, "NOT_MERMAID");
+  assert.equal(t.store.updates.length, 0);
+  const t2 = makeCtx({ collection: "posts", id: "E1", code: flow, blockKey: "js1", convert: true }, { body: withJs });
+  const r2 = await place(t2.ctx);
+  assert.equal(r2.mode, "updated");
+  assert.deepEqual(t2.store.data.body[3], { _type: "code", _key: "js1", language: "mermaid", code: flow, filename: "a.js" });
+});
+
 test("Diagram_Place refuses bad input without saving", async () => {
   const place = createPlugin().routes["diagram-place"].handler;
   const cases = [

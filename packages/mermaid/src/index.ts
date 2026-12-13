@@ -65,7 +65,13 @@ const placeInput = z.object({
 			"Portable Text field. Omit when the collection has only one; otherwise the call fails with AMBIGUOUS_FIELD and lists the candidates.",
 		),
 	code: codeSchema,
-	blockKey: z.string().min(1).optional().describe("_key of an existing code block to change. It becomes a mermaid block."),
+	blockKey: z.string().min(1).optional().describe("_key of an existing mermaid code block to change."),
+	convert: z
+		.boolean()
+		.default(false)
+		.describe(
+			"With blockKey: allow changing a code block in another language (or none) into a mermaid diagram. Without it such a block is left alone and the call returns NOT_MERMAID. Ask the user first: the code they wrote is replaced.",
+		),
 	insertAfter: z.string().min(1).optional().describe("Insert a new mermaid code block after the block with this _key."),
 	insertAt: z.enum(["start", "end"]).optional().describe("Insert a new mermaid code block at the start or the end of the field."),
 });
@@ -219,6 +225,13 @@ async function place(ctx: RouteContext): Promise<PlaceResult> {
 		const block = blocks[index];
 		if (!isRecord(block) || block._type !== BLOCK_TYPE) {
 			return fail("BLOCK_NOT_FOUND", `No code block with _key ${input.blockKey} in ${field}`);
+		}
+		const language = typeof block.language === "string" ? block.language.trim().toLowerCase() : "";
+		if (language !== LANGUAGE && !input.convert) {
+			return fail(
+				"NOT_MERMAID",
+				`The code block ${input.blockKey} is ${language || "plain text"}, not mermaid. Pass convert: true to replace it with a diagram.`,
+			);
 		}
 		// Keep anything else the block carries (e.g. filename); replace language and code.
 		blocks[index] = { ...block, ...diagramBlock(input.blockKey, input.code) };

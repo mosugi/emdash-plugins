@@ -123,10 +123,11 @@ back as shown; the enrichment colours otherwise derive from `bg` and `fg`.
   phones), or `UNSUPPORTED_TYPE`. The parser skips lines it cannot read rather
   than failing, so `labels` is how to tell that every node and message made it
   in.
-- **`mermaid__Diagram_Place`** `{ collection, id, field?, code, blockKey | insertAfter | insertAt }`:
+- **`mermaid__Diagram_Place`** `{ collection, id, field?, code, blockKey | insertAfter | insertAt, convert? }`:
   inserts a code block `{ _type: "code", language: "mermaid", code }`
   (`insertAfter` a block's `_key`, or `insertAt` `start` / `end`) or changes
-  the code block with `blockKey`. The source is rendered first and nothing is
+  the mermaid code block with `blockKey`. A code block in another language is
+  left alone (`NOT_MERMAID`) unless `convert: true`. The source is rendered first and nothing is
   saved if it fails. Works on the entry's draft revision, so published entries
   get a draft change. Needs `content:edit_any`.
 
