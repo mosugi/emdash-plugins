@@ -110,3 +110,14 @@ console.log("place: ok");
   assert.equal(p3.admin.pages?.length ?? 0, 0); assert.equal(p3.routes.admin, undefined); assert.equal(p3.admin.editorPanels.length, 1);
   console.log("folder: ok");
 }
+{
+  // A create conflict (another request made the folder first) reuses that folder.
+  let lists = 0;
+  const self = { fetch: async (req) => {
+    if (req.method === "GET") return Response.json({ success: true, data: { items: lists++ ? [{ id: "F7", name: "外部メディア" }] : [] } });
+    if (req.method === "POST") return Response.json({ success: false, error: { code: "CONFLICT", message: "exists" } }, { status: 409 });
+    return Response.json({ success: true, data: { item: {} } }); } };
+  const r = await createPlugin({}, { selfFetcher: self }).routes["import-from-url"].handler(makeCtx({ url }, { entryData: {}, fields: one }).ctx);
+  assert.equal(r.folderId, "F7"); assert.equal(r.warnings, undefined);
+  console.log("folder conflict: ok");
+}

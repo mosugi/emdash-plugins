@@ -345,14 +345,17 @@ type ApiBody<T> = { success?: boolean; data?: T; error?: { code?: string; messag
 
 /** The id of the media folder named `name`, created when there is none. */
 async function folderId(ctx: RouteContext, self: Fetcher, headers: Headers, name: string): Promise<string> {
-	const list = new URL("/_emdash/api/media/folders", ctx.request.url);
-	list.searchParams.set("q", name);
-	list.searchParams.set("limit", String(PAGE));
-	const listed = await self.fetch(new Request(list, { headers }));
-	const found = (await listed.json().catch(() => null)) as ApiBody<{ items?: Array<{ id: string; name: string }> }>;
-	if (!listed.ok || !found?.success) throw new Error(found?.error?.message ?? `folder list returned HTTP ${listed.status}`);
-	const match = found.data?.items?.find((f) => f.name === name);
-	if (match) return match.id;
+	const findFolder = async (): Promise<string | undefined> => {
+		const list = new URL("/_emdash/api/media/folders", ctx.request.url);
+		list.searchParams.set("q", name);
+		list.searchParams.set("limit", String(PAGE));
+		const listed = await self.fetch(new Request(list, { headers }));
+		const found = (await listed.json().catch(() => null)) as ApiBody<{ items?: Array<{ id: string; name: string }> }>;
+		if (!listed.ok || !found?.success) throw new Error(found?.error?.message ?? `folder list returned HTTP ${listed.status}`);
+		return found.data?.items?.find((f) => f.name === name)?.id;
+	};
+	const existing = await findFolder();
+	if (existing) return existing;
 
 	const createHeaders = new Headers(headers);
 	createHeaders.set("Content-Type", "application/json");
@@ -364,6 +367,11 @@ async function folderId(ctx: RouteContext, self: Fetcher, headers: Headers, name
 		}),
 	);
 	const body = (await created.json().catch(() => null)) as ApiBody<{ item?: { id: string } }>;
+	// Another request created it first (folder names are unique): use that one.
+	if (body?.error?.code === "CONFLICT") {
+		const raced = await findFolder();
+		if (raced) return raced;
+	}
 	if (!created.ok || !body?.data?.item?.id) throw new Error(body?.error?.message ?? `folder create returned HTTP ${created.status}`);
 	return body.data.item.id;
 }
