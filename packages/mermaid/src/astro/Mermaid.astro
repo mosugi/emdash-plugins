@@ -1,0 +1,62 @@
+---
+/**
+ * Renders a 図解（Mermaid） block as an inline SVG at request time. Colours
+ * come from the site's CSS custom properties (see the package README), so
+ * the diagram follows light and dark themes without client-side JavaScript.
+ *
+ * If the source does not render, the source itself is shown as a code block
+ * so the page still carries its content.
+ */
+import { hash, renderDiagramCached } from "../render.ts";
+
+interface Props {
+	node: { _key?: string; code?: string; caption?: string; alt?: string };
+}
+
+const { node } = Astro.props;
+const code = typeof node.code === "string" ? node.code : "";
+const caption = typeof node.caption === "string" ? node.caption.trim() : "";
+const alt = typeof node.alt === "string" ? node.alt.trim() : "";
+// Unique per block, so the same diagram twice on a page keeps distinct ids.
+const idPrefix = `mermaid-${(node._key ?? "").replace(/[^\w-]/g, "") || "x"}-${hash(code)}`;
+const result = code.trim() ? renderDiagramCached(code, { idPrefix }) : null;
+const label = alt || caption || "図";
+const svg = result?.ok
+	? result.svg.replace(
+			/^<svg/,
+			`<svg role="img" aria-label="${label.replace(/&/g, "&amp;").replace(/"/g, "&quot;").replace(/</g, "&lt;")}"`,
+		)
+	: null;
+---
+
+{
+	code.trim() && (
+		<figure class="emdash-mermaid" data-diagram-type={result?.ok ? result.diagramType : undefined}>
+			{svg ? (
+				<div class="emdash-mermaid__canvas" set:html={svg} />
+			) : (
+				<pre class="emdash-mermaid__source"><code class="language-mermaid">{code}</code></pre>
+			)}
+			{caption && <figcaption>{caption}</figcaption>}
+		</figure>
+	)
+}
+
+<style>
+	.emdash-mermaid {
+		margin-inline: 0;
+	}
+	.emdash-mermaid__canvas {
+		display: flex;
+		justify-content: center;
+		overflow-x: auto;
+	}
+	.emdash-mermaid__canvas :global(svg) {
+		display: block;
+		max-width: 100%;
+		height: auto;
+	}
+	.emdash-mermaid figcaption {
+		text-align: center;
+	}
+</style>

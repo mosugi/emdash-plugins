@@ -11,6 +11,11 @@
       "name": "canva-image-to-emdash",
       "source": "./claude-plugins/canva-image-to-emdash",
       "description": "Canvaで画像を作ってEmDashサイトの記事に入れる（本文画像の生成・差し替え、ブランドテンプレートからのアイキャッチ作成）。external-media プラグインと組み合わせて使う。"
+    },
+    {
+      "name": "mermaid-diagram-to-emdash",
+      "source": "./claude-plugins/mermaid-diagram-to-emdash",
+      "description": "EmDashサイトの記事に図解を入れる（記事を読んで図にする箇所を選び、Mermaidで描いて確かめ、図解ブロックとして本文に入れる・直す）。mermaid プラグインと組み合わせて使う。"
     }
   ]
 }

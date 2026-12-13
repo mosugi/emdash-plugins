@@ -1,0 +1,137 @@
+// Checks rendering and the MCP routes against a mocked plugin context. Run after `pnpm build`.
+import assert from "node:assert/strict";
+import { test } from "node:test";
+const { createPlugin, renderDiagram, check } = await import(new URL("../dist/index.js", import.meta.url).href);
+
+const flow = 'graph TD\n  A["記事を書く"] --> B{"図にする？"}\n  B -->|"する"| C["Mermaidで描く"]\n  B -->|"しない"| D["公開"]\n  C --> D';
+
+test("renders inlineable, scoped SVG", () => {
+  const r = renderDiagram(flow, { idPrefix: "m1" });
+  assert.equal(r.ok, true);
+  assert.equal(r.diagramType, "flowchart");
+  assert.ok(r.width > 0 && r.height > 0);
+  assert.match(r.svg, /^<svg xmlns="http:\/\/www.w3.org\/2000\/svg" id="m1"/);
+  assert.doesNotMatch(r.svg, /@import|fonts\.googleapis/);
+  assert.match(r.svg, /--bg:var\(--mermaid-bg,Canvas\)/);
+  // Every id is prefixed and every reference points at a prefixed id.
+  for (const [, id] of r.svg.matchAll(/\sid="([^"]+)"/g)) assert.ok(id === "m1" || id.startsWith("m1-"), id);
+  for (const [, ref] of r.svg.matchAll(/url\(#([^)]+)\)/g)) assert.ok(ref.startsWith("m1-"), ref);
+  // Every style rule is scoped to the diagram.
+  for (const [, css] of r.svg.matchAll(/<style>([\s\S]*?)<\/style>/g)) {
+    for (const [, sel] of css.matchAll(/([^{}]+)\{/g)) {
+      for (const s of sel.split(",")) assert.ok(s.trim().startsWith("#m1"), `unscoped selector: ${s.trim()}`);
+    }
+  }
+  assert.match(r.svg, /font-family: var\(--mermaid-font, inherit\)/);
+});
+
+test("renders every supported type", () => {
+  const sources = {
+    sequence: "sequenceDiagram\n  利用者->>サイト: 記事を開く\n  サイト-->>利用者: 図入りのページ",
+    state: "stateDiagram-v2\n  [*] --> 下書き\n  下書き --> 公開\n  公開 --> [*]",
+    class: "classDiagram\n  Animal <|-- Duck",
+    er: "erDiagram\n  POST ||--o{ COMMENT : has",
+    xychart: 'xychart-beta\n  x-axis ["1月", "2月"]\n  bar [3, 5]',
+  };
+  for (const [type, code] of Object.entries(sources)) {
+    const r = renderDiagram(code);
+    assert.equal(r.ok, true, `${type}: ${r.message}`);
+    assert.equal(r.diagramType, type);
+  }
+});
+
+test("escapes labels and attribute values", () => {
+  const r = renderDiagram('graph LR\n  A["<script>alert(1)</script>"] -->|"<img src=x onerror=alert(1)>"| B\n  classDef x fill:#f00" onmouseover="alert(1)\n  class A x');
+  assert.equal(r.ok, true);
+  assert.doesNotMatch(r.svg, /<script|<img|" onmouseover=/);
+});
+
+test("reports bad sources", () => {
+  assert.equal(renderDiagram("").error, "EMPTY");
+  assert.equal(renderDiagram("pie\n  \"a\": 1").error, "UNSUPPORTED_TYPE");
+  const fm = renderDiagram("---\ntitle: x\n---\n%% comment\ngraph LR\n  A --> B");
+  assert.equal(fm.ok, true, fm.message);
+});
+
+test("check returns ascii and warns on wide diagrams", () => {
+  const r = check(flow);
+  assert.equal(r.ok, true);
+  assert.equal(typeof r.ascii, "string");
+  for (const label of ["記事を書く", "図にする？", "Mermaidで描く", "公開", "する", "しない"]) assert.ok(r.labels.includes(label), label);
+  const wide = check("graph LR\n" + Array.from({ length: 12 }, (_, i) => `  N${i}["ノード${i}"] --> N${i + 1}["ノード${i + 1}"]`).join("\n"));
+  assert.ok(wide.warnings?.[0]?.includes("wide"));
+});
+
+function makeCtx(input, data, fields = [{ slug: "body", type: "portableText" }]) {
+  const store = { data: structuredClone(data), updates: [] };
+  return {
+    store,
+    ctx: {
+      input,
+      schema: { getCollection: async (slug) => (slug === "posts" ? { slug, fields } : null) },
+      content: {
+        get: async (c, id) => (id === "E1" ? { id, status: "published", liveRevisionId: "r1", draftRevisionId: "r1", data: store.data } : null),
+        update: async (c, id, d) => { store.updates.push(d); Object.assign(store.data, d); return { id, status: "published" }; },
+      },
+    },
+  };
+}
+
+const body = [
+  { _type: "block", _key: "p1", children: [{ _type: "span", text: "はじめに" }] },
+  { _type: "mermaid", _key: "m1", code: "graph LR\n  A --> B", caption: "古い図", alt: "AからB" },
+  { _type: "block", _key: "p2", children: [{ _type: "span", text: "おわりに" }] },
+];
+
+test("Diagram_Place inserts after a block", async () => {
+  const place = createPlugin().routes["diagram-place"].handler;
+  const t = makeCtx({ collection: "posts", id: "E1", code: flow, caption: "流れ", insertAfter: "p1" }, { body });
+  const r = await place(t.ctx);
+  assert.equal(r.ok, true, r.message);
+  assert.equal(r.mode, "inserted");
+  assert.equal(r.field, "body");
+  const blocks = t.store.data.body;
+  assert.equal(blocks.length, 4);
+  assert.deepEqual(blocks[1], { _type: "mermaid", _key: r.blockKey, caption: "流れ", code: flow });
+});
+
+test("Diagram_Place updates a block and keeps caption and alt", async () => {
+  const place = createPlugin().routes["diagram-place"].handler;
+  const t = makeCtx({ collection: "posts", id: "E1", code: flow, blockKey: "m1" }, { body });
+  const r = await place(t.ctx);
+  assert.equal(r.mode, "updated");
+  assert.deepEqual(t.store.data.body[1], { _type: "mermaid", _key: "m1", caption: "古い図", code: flow, alt: "AからB" });
+});
+
+test("Diagram_Place refuses bad input without saving", async () => {
+  const place = createPlugin().routes["diagram-place"].handler;
+  const cases = [
+    [{ collection: "posts", id: "E1", code: "pie\n  \"a\": 1", insertAt: "end" }, "UNSUPPORTED_TYPE"],
+    [{ collection: "posts", id: "E1", code: flow, blockKey: "p1" }, "BLOCK_NOT_FOUND"],
+    [{ collection: "posts", id: "E1", code: flow }, "INVALID_INPUT"],
+    [{ collection: "posts", id: "E1", code: flow, insertAt: "end", blockKey: "m1" }, "INVALID_INPUT"],
+    [{ collection: "posts", id: "NOPE", code: flow, insertAt: "end" }, "NOT_FOUND"],
+  ];
+  for (const [input, error] of cases) {
+    const t = makeCtx(input, { body });
+    const r = await place(t.ctx);
+    assert.equal(r.ok, false, JSON.stringify(input));
+    if (error) assert.equal(r.error, error);
+    assert.equal(t.store.updates.length, 0);
+  }
+  const two = makeCtx({ collection: "posts", id: "E1", code: flow, insertAt: "end" }, { body }, [
+    { slug: "body", type: "portableText" },
+    { slug: "summary", type: "portableText" },
+  ]);
+  const r = await place(two.ctx);
+  assert.equal(r.error, "AMBIGUOUS_FIELD");
+  assert.deepEqual(r.candidates, ["body", "summary"]);
+});
+
+test("block definition", () => {
+  const plugin = createPlugin();
+  const block = plugin.admin.portableTextBlocks[0];
+  assert.equal(block.type, "mermaid");
+  assert.deepEqual(block.fields.map((f) => f.action_id), ["caption", "code", "alt"]);
+  assert.deepEqual(Object.keys(plugin.mcp?.tools ?? {}).sort(), ["Diagram_Check", "Diagram_Place"]);
+});
