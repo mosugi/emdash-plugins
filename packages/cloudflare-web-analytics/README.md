@@ -23,6 +23,10 @@ each time you look. Nothing is stored in the site's database.
 
 It covers the main numbers, not everything the Cloudflare dashboard has (no
 filters, comparisons or per-page Web Vitals); open the dashboard for those.
+The site overview and each page's numbers end with a "Cloudflare で開く" link
+to the same host, path and range in the dashboard's Web Analytics, and the MCP
+tools return it as `dashboardUrl`. The link needs a Cloudflare login, and the
+dashboard shows at most the last 30 days, so a 90-day view links to its last 30.
 
 ## Why not just the Cloudflare dashboard or Cloudflare's own MCP server
 

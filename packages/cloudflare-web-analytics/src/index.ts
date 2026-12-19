@@ -90,6 +90,8 @@ export interface PageStats {
 	/** Referrer hosts by pageviews; "(direct)" is no referrer. */
 	referrers: Array<{ source: string; pageviews: number }>;
 	countries: Array<{ country: string; pageviews: number }>;
+	/** The same page and range on the Cloudflare dashboard (at most its last 30 days). */
+	dashboardUrl?: string;
 	note: string;
 }
 
@@ -118,6 +120,8 @@ export interface SiteStats {
 	browsers: Array<{ browser: string; pageviews: number }>;
 	/** Core Web Vitals, or null when Cloudflare has no samples for the range. */
 	vitals: { samples: number; lcp: VitalStat; inp: VitalStat; cls: VitalStat } | null;
+	/** The same host and range on the Cloudflare dashboard (at most its last 30 days). */
+	dashboardUrl?: string;
 	note: string;
 }
 
@@ -391,6 +395,33 @@ async function graphql(ctx: RouteContext, config: Config, query: string, variabl
 	return { data: isRecord(body) ? body.data : null };
 }
 
+/** The dashboard offers these ranges and at most the last 30 days. */
+const DASHBOARD_PRESETS = [7, 14, 21, 30];
+const DASHBOARD_MAX_DAYS = 30;
+
+/** Days the dashboard link covers: the range itself, or its last 30 days. */
+export function dashboardDays(days: number): number {
+	return Math.min(days, DASHBOARD_MAX_DAYS);
+}
+
+/**
+ * Cloudflare dashboard's Web Analytics, filtered to the host and path and to the same range,
+ * so the numbers can be checked there. Longer ranges open its last 30 days.
+ */
+export function dashboardUrl(args: { accountId: string; host: string | null; path: string | null; days: number; from: Date; to: Date }): string {
+	const iso = (d: Date) => d.toISOString().replace(/\.\d{3}Z$/, "Z");
+	const days = dashboardDays(args.days);
+	const time = DASHBOARD_PRESETS.includes(days) ? `${days}d` : days === args.days ? `${iso(args.from)}/${iso(args.to)}` : `${DASHBOARD_MAX_DAYS}d`;
+	// The dashboard filters one exact path; the stats count it with and without a trailing slash.
+	const path = args.path && args.path.length > 1 ? args.path.replace(/\/+$/, "") || "/" : args.path;
+	const query = [
+		args.host ? `host=${encodeURIComponent(args.host)}` : "",
+		path ? `path=${encodeURIComponent(path)}` : "",
+		`time=${time}`,
+	].filter(Boolean);
+	return `https://dash.cloudflare.com/${encodeURIComponent(args.accountId)}/web-analytics/overview?${query.join("&")}`;
+}
+
 function range(days: number): { from: Date; to: Date } {
 	const to = new Date();
 	return { from: new Date(to.getTime() - days * DAY_MS), to };
@@ -407,9 +438,10 @@ async function fetchStats(
 	const filter = buildFilter({ siteTag: config.siteTag, host: target.host, path: target.path, from, to });
 	const result = await graphql(ctx, config, QUERY, { filter, top: Math.max(top, 1) });
 	if ("ok" in result) return result;
-	const stats = shapeStats(result.data, { host: target.host, path: target.path, days, from, to });
-	if (stats.ok && top === 0) return { ...stats, referrers: [], countries: [] };
-	return stats;
+	const shaped = shapeStats(result.data, { host: target.host, path: target.path, days, from, to });
+	if (!shaped.ok) return shaped;
+	const stats = { ...shaped, dashboardUrl: dashboardUrl({ accountId: config.accountId, host: target.host, path: target.path, days, from, to }) };
+	return top === 0 ? { ...stats, referrers: [], countries: [] } : stats;
 }
 
 async function siteStats(ctx: RouteContext, options: WebAnalyticsOptions, deps: Deps, days: number, top: number): Promise<SiteStats | Failure> {
@@ -419,7 +451,9 @@ async function siteStats(ctx: RouteContext, options: WebAnalyticsOptions, deps: 
 	const filter = buildFilter({ siteTag: config.siteTag, host: config.hostname, path: null, from, to });
 	const result = await graphql(ctx, config, SITE_QUERY, { filter, vitalsFilter: filter, top });
 	if ("ok" in result) return result;
-	return shapeSite(result.data, { host: config.hostname, days, from, to });
+	const stats = shapeSite(result.data, { host: config.hostname, days, from, to });
+	if (!stats.ok) return stats;
+	return { ...stats, dashboardUrl: dashboardUrl({ accountId: config.accountId, host: config.hostname, path: null, days, from, to }) };
 }
 
 /** Resolve a URL, a path, or an entry to host and path. */
@@ -471,6 +505,14 @@ function failureBlocks(failure: Failure): Blocks {
 	];
 }
 
+/** A link to the same numbers on the Cloudflare dashboard. */
+function dashboardLink(stats: { dashboardUrl?: string; days: number }): Blocks {
+	if (!stats.dashboardUrl) return [];
+	const days = dashboardDays(stats.days);
+	const label = days === stats.days ? "Cloudflare で開く" : `Cloudflare で開く（直近${days}日）`;
+	return [{ type: "actions", elements: [{ type: "link", label, target: { kind: "external", url: stats.dashboardUrl } }] }];
+}
+
 function totalsBlock(stats: { pageviews: number; visits: number; days: number }): Record<string, unknown> {
 	return {
 		type: "stats",
@@ -510,7 +552,7 @@ export function statsBlocks(stats: PageStats | Failure, compact = false): Blocks
 	if (!stats.ok) return failureBlocks(stats);
 	const blocks: Blocks = [totalsBlock(stats), dailyChart(stats.daily, compact ? 160 : 260), countTable("referrers", "参照元", "source", stats.referrers)];
 	if (!compact) blocks.push(countTable("countries", "国", "country", stats.countries));
-	blocks.push({ type: "context", text: `${label(stats)}。${CONTEXT_NOTE}` });
+	blocks.push({ type: "context", text: `${label(stats)}。${CONTEXT_NOTE}` }, ...dashboardLink(stats));
 	return blocks;
 }
 
@@ -584,6 +626,7 @@ export function siteBlocks(stats: SiteStats | Failure, compact = false): Blocks 
 		{ type: "header", text: "Core Web Vitals" },
 		stats.vitals ? vitalsBlock(stats.vitals) : { type: "context", text: "この期間の Core Web Vitals のデータがありません。" },
 		{ type: "context", text: `${stats.host ?? "全ホスト"}。${CONTEXT_NOTE}` },
+		...dashboardLink(stats),
 	];
 }
 
@@ -702,6 +745,7 @@ const siteStatsOutput = z.object({
 	devices: countRows("device").optional(),
 	browsers: countRows("browser").optional(),
 	vitals: z.object({ samples: z.number(), lcp: vitalStat, inp: vitalStat, cls: vitalStat }).nullable().optional(),
+	dashboardUrl: z.string().optional(),
 	note: z.string().optional(),
 });
 
@@ -719,6 +763,7 @@ const pageStatsOutput = z.object({
 	daily: z.array(z.object({ date: z.string(), pageviews: z.number(), visits: z.number() })).optional(),
 	referrers: z.array(z.object({ source: z.string(), pageviews: z.number() })).optional(),
 	countries: z.array(z.object({ country: z.string(), pageviews: z.number() })).optional(),
+	dashboardUrl: z.string().optional(),
 	note: z.string().optional(),
 });
 
@@ -782,7 +827,7 @@ export function createPlugin(options: WebAnalyticsOptions = {}, deps: Deps = {})
 			tools: {
 				Site_Stats: {
 					description:
-						"Cloudflare Web Analytics for the whole site, read live (nothing is stored): pageviews, visits and a daily series over the last `days` days, the top pages (host and path), referrer hosts, countries, device types and browsers, and Core Web Vitals at the 75th percentile (LCP and INP in milliseconds, CLS as a score) with good / needs-improvement / poor sample counts (vitals is null without samples; a p75 is null when Cloudflare has no value for it, as for CLS and INP outside Chromium). Counts only the configured hostname when one is set, otherwise every host of the site tag. Use Page_Stats for one page. Counts are sampled estimates (often multiples of 10), bots excluded, days in UTC.",
+						"Cloudflare Web Analytics for the whole site, read live (nothing is stored): pageviews, visits and a daily series over the last `days` days, the top pages (host and path), referrer hosts, countries, device types and browsers, and Core Web Vitals at the 75th percentile (LCP and INP in milliseconds, CLS as a score) with good / needs-improvement / poor sample counts (vitals is null without samples; a p75 is null when Cloudflare has no value for it, as for CLS and INP outside Chromium). Counts only the configured hostname when one is set, otherwise every host of the site tag. Use Page_Stats for one page. dashboardUrl opens the same numbers on the Cloudflare dashboard (its last 30 days at most; it needs a Cloudflare login). Counts are sampled estimates (often multiples of 10), bots excluded, days in UTC.",
 					route: "site-stats",
 					input: siteStatsInput,
 					output: siteStatsOutput,
@@ -790,7 +835,7 @@ export function createPlugin(options: WebAnalyticsOptions = {}, deps: Deps = {})
 				},
 				Page_Stats: {
 					description:
-						"Cloudflare Web Analytics for one page of this site, read live (nothing is stored): pageviews, visits, a daily series, top referrer hosts and countries over the last `days` days. Give url (a full URL or a path such as /posts/hello) or collection and id of an entry (its public URL is used; unpublished entries have none). A path without a host counts on the configured hostname, or on every host of the site tag when none is set. Counts are sampled estimates (often multiples of 10), bots excluded, days in UTC; small pages can show 0.",
+						"Cloudflare Web Analytics for one page of this site, read live (nothing is stored): pageviews, visits, a daily series, top referrer hosts and countries over the last `days` days. Give url (a full URL or a path such as /posts/hello) or collection and id of an entry (its public URL is used; unpublished entries have none). A path without a host counts on the configured hostname, or on every host of the site tag when none is set. Counts are sampled estimates (often multiples of 10), bots excluded, days in UTC; small pages can show 0. dashboardUrl opens the same page on the Cloudflare dashboard (its last 30 days at most; it needs a Cloudflare login).",
 					route: "page-stats",
 					input: pageStatsInput,
 					output: pageStatsOutput,

@@ -2,7 +2,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 
-const { createPlugin, parseTarget, pathVariants } = await import(new URL("../dist/index.js", import.meta.url).href);
+const { createPlugin, dashboardUrl, parseTarget, pathVariants } = await import(new URL("../dist/index.js", import.meta.url).href);
 
 const today = new Date().toISOString().slice(0, 10);
 const sample = {
@@ -298,4 +298,35 @@ test("a Web Vitals percentile Cloudflare cannot give is null, not a score", asyn
   const page = makeCtx({ type: "page_load", page: "/" }, { settings: configured, response: partial });
   const blocks = (await plugin.routes.admin.handler(page.ctx)).blocks.filter((b) => b.type === "stats");
   assert.deepEqual(blocks[1].items.map((i) => i.value), ["499 ms", "データなし", "データなし"]);
+});
+
+test("stats link to the same numbers on the Cloudflare dashboard", async () => {
+  const from = new Date("2026-12-09T10:00:00.123Z");
+  const to = new Date("2026-12-19T10:00:00.456Z");
+  assert.equal(
+    dashboardUrl({ accountId: "acc", host: "example.com", path: "/posts/hello", days: 7, from, to }),
+    "https://dash.cloudflare.com/acc/web-analytics/overview?host=example.com&path=%2Fposts%2Fhello&time=7d",
+  );
+  assert.equal(
+    dashboardUrl({ accountId: "acc", host: null, path: null, days: 10, from, to }),
+    "https://dash.cloudflare.com/acc/web-analytics/overview?time=2026-12-09T10:00:00Z/2026-12-19T10:00:00Z",
+  );
+  assert.equal(dashboardUrl({ accountId: "acc", host: null, path: "/", days: 90, from, to }), "https://dash.cloudflare.com/acc/web-analytics/overview?path=%2F&time=30d");
+
+  const plugin = createPlugin({}, { env: {} });
+  const mcp = makeCtx({ url: "https://example.com/posts/hello/", days: 7, top: 5 }, { settings: configured });
+  const out = await plugin.routes["page-stats"].handler(mcp.ctx);
+  assert.equal(out.dashboardUrl, "https://dash.cloudflare.com/acc/web-analytics/overview?host=example.com&path=%2Fposts%2Fhello&time=7d");
+
+  const page = makeCtx({ type: "form_submit", action_id: "show", values: { target: "/posts/hello", days: "90" } }, { settings: configured });
+  const shown = await plugin.routes.admin.handler(page.ctx);
+  const link = shown.blocks.flatMap((b) => (b.type === "actions" ? b.elements : [])).find((e) => e.type === "link");
+  assert.equal(link.label, "Cloudflare で開く（直近30日）");
+  assert.deepEqual(link.target, { kind: "external", url: "https://dash.cloudflare.com/acc/web-analytics/overview?path=%2Fposts%2Fhello&time=30d" });
+
+  const whole = makeCtx({ type: "page_load", page: "/" }, { settings: configured, response: site });
+  const overview = await plugin.routes.admin.handler(whole.ctx);
+  const siteLink = overview.blocks.flatMap((b) => (b.type === "actions" ? b.elements : [])).find((e) => e.type === "link");
+  assert.equal(siteLink.label, "Cloudflare で開く");
+  assert.equal(siteLink.target.url, "https://dash.cloudflare.com/acc/web-analytics/overview?time=30d");
 });
