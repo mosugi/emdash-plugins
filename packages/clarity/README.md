@@ -171,3 +171,11 @@ Failures come back as `{ ok: false, error, message }`, e.g. `NOT_CONFIGURED`,
 - Microsoft's documentation and the live API spell metric and field names
   differently (for example "Rage Click Count" and `RageClickCount`,
   `distantUserCount` and `distinctUserCount`); the plugin accepts both.
+- When Clarity recorded one page under several URLs (query strings, a
+  trailing slash), `Page_Stats` adds the rows up and lists them in `urls`.
+  Clarity gives no session IDs, so a session that saw more than one of them
+  counts once per URL: sessions and users are then an upper bound. The editor
+  panel says so when it happens.
+- Requests for the same period and breakdown that arrive while one is still
+  on its way share it, so a burst of page loads costs one of the 10 daily
+  requests.

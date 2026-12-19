@@ -268,6 +268,49 @@ test("the widget and the editor panel wait for a press", async () => {
   assert.match(JSON.stringify((await plugin.routes["editor-panel"].handler(unpublished.ctx)).blocks), /公開すると/);
 });
 
+test("requests that arrive while one is on its way share it", async () => {
+  for (const cacheMinutes of [60, 0]) {
+    clearCache();
+    const plugin = createPlugin({ cacheMinutes }, { env: {} });
+    const a = makeCtx({ days: 3 });
+    const b = makeCtx({ days: 3 });
+    const c = makeCtx({ url: "/posts/hello", days: 3 });
+    // With nothing kept (cacheMinutes 0), only requests that overlap in time can share, so Page_Stats joins only when answers are kept.
+    const outs = await Promise.all([
+      plugin.routes["site-stats"].handler(a.ctx),
+      plugin.routes["site-stats"].handler(b.ctx),
+      ...(cacheMinutes ? [plugin.routes["page-stats"].handler(c.ctx)] : []),
+    ]);
+    assert.ok(outs.every((o) => o.ok), JSON.stringify(outs));
+    assert.equal(a.calls.length + b.calls.length + c.calls.length, 2, `cacheMinutes ${cacheMinutes}`);
+    assert.equal(outs[0].sessions, outs[1].sessions);
+  }
+  // Once the request is done, a new one goes out when nothing is kept.
+  const off = createPlugin({ cacheMinutes: 0 }, { env: {} });
+  const later = makeCtx({ days: 3 });
+  await off.routes["site-stats"].handler(later.ctx);
+  assert.equal(later.calls.length, 2);
+});
+
+test("labels say what the numbers cover", async () => {
+  const plugin = createPlugin({ hostname: "example.com" }, { env: {} });
+  const site = await plugin.routes["site-stats"].handler(makeCtx({ days: 3 }).ctx);
+  assert.match(site.note, /whole Clarity project/);
+  const shown = await plugin.routes.admin.handler(makeCtx({ type: "block_action", action_id: "site_period", value: 3 }).ctx);
+  assert.match(JSON.stringify(shown.blocks), /合計は Clarity プロジェクト全体、ページ一覧は example\.com/);
+
+  const merged = await plugin.routes["page-stats"].handler(makeCtx({ url: "/posts/hello", days: 3 }).ctx);
+  assert.equal(merged.urls.length, 2);
+  assert.match(merged.note, /upper|higher than the real/);
+  const single = await plugin.routes["page-stats"].handler(makeCtx({ url: "https://example.com/", days: 3 }).ctx);
+  assert.equal(single.urls.length, 1);
+  assert.doesNotMatch(single.note, /several URLs/);
+
+  const ui = { entry: { collection: "posts", id: "1" } };
+  const panel = await plugin.routes["editor-panel"].handler(makeCtx({ type: "page_load" }, { ui }).ctx);
+  assert.match(JSON.stringify(panel.blocks), /2 通りの URL/);
+});
+
 test("the MCP tools are declared", () => {
   const plugin = createPlugin();
   assert.deepEqual(Object.keys(plugin.mcp.tools).sort(), ["Page_Stats", "Site_Stats"]);

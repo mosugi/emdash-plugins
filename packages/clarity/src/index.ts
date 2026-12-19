@@ -175,6 +175,11 @@ interface Deps {
 const NOTE =
 	"Microsoft Clarity Data Export API: the last `days` × 24 hours before fetchedAt, at most 3 days. Clarity allows 10 requests per project per day; answers are reused from memory for a while. sessions excludes bots; percentages and scrollDepth are 0-100; engagement times are seconds as Clarity returns them.";
 
+const SITE_NOTE = `${NOTE} The totals cover the whole Clarity project, whatever hostname is set; hostname only filters pages.`;
+
+const MERGED_NOTE =
+	" Clarity recorded this page under several URLs (see urls), so their rows are added up: a session that saw more than one of them counts once per URL, so sessions and users can be higher than the real figure, and the averages lean toward such sessions.";
+
 function fail(error: string, message: string): Failure {
 	return { ok: false, error, message };
 }
@@ -327,7 +332,11 @@ function mean(items: Array<{ value: number | null; weight: number }>): number | 
 	return known.reduce((s, i) => s + (i.value ?? 0) * i.weight, 0) / weight;
 }
 
-/** Several rows of one page (query strings, trailing slashes) as one: counts add up, averages weigh by sessions. */
+/**
+ * Several rows of one page (query strings, trailing slashes) as one: counts add up, averages weigh by sessions.
+ * Clarity gives no session IDs, so a session that reached two of the URLs is counted in both rows: the sums are
+ * an upper bound, and callers say so when more than one row was merged.
+ */
 export function mergeRows(rows: Metrics[]): Metrics {
 	if (rows.length === 1 && rows[0]) return rows[0];
 	const merged = emptyMetrics();
@@ -403,6 +412,7 @@ const cache = new Map<string, Insights>();
 /** Forget every kept answer (tests). */
 export function clearCache(): void {
 	cache.clear();
+	inflight.clear();
 }
 
 function hash(value: string): string {
@@ -430,6 +440,11 @@ function errorFor(status: number): Failure {
 	return fail("CLARITY_ERROR", `Clarity: HTTP ${status}.`);
 }
 
+type Fetched = { insights: Insights; cached: boolean } | Failure;
+
+/** Requests to Clarity still on their way, by cache key, so callers that arrive meanwhile share one request of the daily 10. */
+const inflight = new Map<string, Promise<Fetched>>();
+
 /** One period and dimension: from memory when fresh enough, from Clarity unless cacheOnly. Null: nothing kept and not fetched. */
 async function insights(
 	ctx: RouteContext,
@@ -438,11 +453,20 @@ async function insights(
 	days: number,
 	dimension: Dimension,
 	cacheOnly: boolean,
-): Promise<{ insights: Insights; cached: boolean } | Failure | null> {
+): Promise<Fetched | null> {
 	const now = deps.now?.() ?? Date.now();
 	const hit = cached(config, days, dimension, now);
 	if (hit) return { insights: hit, cached: true };
 	if (cacheOnly) return null;
+	const key = cacheKey(config, days, dimension);
+	const pending = inflight.get(key);
+	if (pending) return pending;
+	const request = fetchInsights(ctx, config, days, dimension, now).finally(() => inflight.delete(key));
+	inflight.set(key, request);
+	return request;
+}
+
+async function fetchInsights(ctx: RouteContext, config: Config, days: number, dimension: Dimension, now: number): Promise<Fetched> {
 	if (!ctx.http) return fail("NO_NETWORK", "The plugin has no network access (network:request).");
 	const query = new URLSearchParams({ numOfDays: String(days) });
 	if (dimension) query.set("dimension1", dimension);
@@ -497,7 +521,7 @@ async function siteStats(
 		pages,
 		breakdowns: totals.insights.breakdowns,
 		...(config.projectId ? { dashboardUrl: dashboardUrl(config.projectId) } : {}),
-		note: NOTE,
+		note: SITE_NOTE,
 	};
 }
 
@@ -542,7 +566,7 @@ async function pageStats(
 		cached: byUrl.cached,
 		...(matches.length ? mergeRows(matches.map(([, m]) => m)) : emptyMetrics()),
 		...(config.projectId ? { dashboardUrl: dashboardUrl(config.projectId) } : {}),
-		note: NOTE,
+		note: matches.length > 1 ? NOTE + MERGED_NOTE : NOTE,
 	};
 }
 
@@ -679,7 +703,8 @@ function breakdownBlocks(breakdowns: Record<string, Breakdown[]>): Blocks {
 
 export function siteBlocks(stats: SiteStats | Failure, compact = false): Blocks {
 	if (!stats.ok) return failureBlocks(stats);
-	const where = stats.host ?? "全ホスト";
+	// The totals come from the call without a dimension, so they cover the whole Clarity project; hostname only filters the page list.
+	const where = stats.host ? `合計は Clarity プロジェクト全体、ページ一覧は ${stats.host} のもの` : "Clarity プロジェクト全体";
 	if (compact) {
 		return [
 			totalsBlock(stats, stats.days, true),
@@ -704,7 +729,16 @@ export function pageBlocks(stats: PageStats | Failure, compact = false): Blocks 
 	if (!stats.ok) return failureBlocks(stats);
 	const where = `${stats.host ?? "（全ホスト）"}${stats.path}`;
 	const none = stats.urls.length === 0 ? [{ type: "context", text: "この期間、Clarity にこのページの記録はありません。" }] : [];
-	return [...none, totalsBlock(stats, stats.days, compact), frictionBlock(stats), fetchedNote(stats, where), ...dashboardLink(stats)];
+	const merged =
+		stats.urls.length > 1
+			? [
+					{
+						type: "context",
+						text: `Clarity はこのページを ${stats.urls.length} 通りの URL（クエリ付きや末尾のスラッシュ違い）で記録しているため、数字を足し合わせています。複数の URL を開いたセッションは重複して数えるので、セッション数と利用者数は実際より多めに出ることがあります。`,
+					},
+				]
+			: [];
+	return [...none, totalsBlock(stats, stats.days, compact), frictionBlock(stats), ...merged, fetchedNote(stats, where), ...dashboardLink(stats)];
 }
 
 function periodButtons(actionId: string, days: number): Record<string, unknown> {
@@ -875,7 +909,7 @@ export function createPlugin(options: ClarityOptions = {}, deps: Deps = {}) {
 					label: "プロジェクト ID（任意）",
 					description: "「Clarity で開く」リンク用。Clarity でプロジェクトを開いたときのアドレスの /projects/view/ の後ろの値",
 				},
-				hostname: { type: "string", label: "ホスト名（任意）", description: "ページ一覧に出すホスト（例: example.com）。パスだけを渡したときにも使う。空なら全ホスト" },
+				hostname: { type: "string", label: "ホスト名（任意）", description: "ページ一覧に出すホスト（例: example.com）。パスだけを渡したときにも使う。空なら全ホスト。合計の数字は常に Clarity プロジェクト全体" },
 			},
 			pages: [{ path: "/", label: "Clarity", icon: "chart-line" }],
 			widgets: [{ id: WIDGET_ID, title: "Clarity（直近3日）", size: "half" }],
@@ -919,7 +953,7 @@ export function createPlugin(options: ClarityOptions = {}, deps: Deps = {}) {
 			tools: {
 				Site_Stats: {
 					description:
-						"Microsoft Clarity for the whole site over the last 1-3 days (Clarity's Data Export API offers no more): sessions (bots excluded), bot sessions, distinct users, pages per session, average scroll depth (0-100), engagement time (totalTime and activeTime in seconds, as Clarity returns them), the share of sessions (0-100) and count of rage clicks, dead clicks, quick backs, excessive scrolling, script errors and error clicks, and the top pages by sessions with the same numbers each. Clarity allows 10 requests per project per day; this tool uses 2 (1 with top 0), and answers are reused from memory for a while (cached: true, fetchedAt says when Clarity was asked). Nothing is stored. Use Page_Stats for one page; it shares the page request. dashboardUrl opens the project's Clarity dashboard (heatmaps and recordings are there; it needs a Clarity login).",
+						"Microsoft Clarity for the whole site over the last 1-3 days (Clarity's Data Export API offers no more): sessions (bots excluded), bot sessions, distinct users, pages per session, average scroll depth (0-100), engagement time (totalTime and activeTime in seconds, as Clarity returns them), the share of sessions (0-100) and count of rage clicks, dead clicks, quick backs, excessive scrolling, script errors and error clicks, and the top pages by sessions with the same numbers each. The totals cover the whole Clarity project; the hostname setting only filters the page list. Clarity allows 10 requests per project per day; this tool uses 2 (1 with top 0), and answers are reused from memory for a while (cached: true, fetchedAt says when Clarity was asked). Nothing is stored. Use Page_Stats for one page; it shares the page request. dashboardUrl opens the project's Clarity dashboard (heatmaps and recordings are there; it needs a Clarity login).",
 					route: "site-stats",
 					input: siteStatsInput,
 					output: siteStatsOutput,
@@ -927,7 +961,7 @@ export function createPlugin(options: ClarityOptions = {}, deps: Deps = {}) {
 				},
 				Page_Stats: {
 					description:
-						"Microsoft Clarity for one page of this site over the last 1-3 days: sessions (bots excluded), users, pages per session, average scroll depth (0-100), engagement time in seconds, and the share of sessions (0-100) and count of rage clicks, dead clicks, quick backs, excessive scrolling, script errors and error clicks. Give url (a full URL or a path such as /posts/hello) or collection and id of an entry (its public URL is used). Clarity's URLs for the page are matched ignoring query strings and a trailing slash, and merged; urls lists them (empty when Clarity has no record). One request returns every page, so this costs at most 1 of Clarity's 10 daily requests per period, and answers are reused from memory for a while. Nothing is stored.",
+						"Microsoft Clarity for one page of this site over the last 1-3 days: sessions (bots excluded), users, pages per session, average scroll depth (0-100), engagement time in seconds, and the share of sessions (0-100) and count of rage clicks, dead clicks, quick backs, excessive scrolling, script errors and error clicks. Give url (a full URL or a path such as /posts/hello) or collection and id of an entry (its public URL is used). Clarity's URLs for the page are matched ignoring query strings and a trailing slash, and added up; urls lists them (empty when Clarity has no record). When there is more than one, a session that saw several of them counts once per URL, so sessions and users are an upper bound. One request returns every page, so this costs at most 1 of Clarity's 10 daily requests per period, and answers are reused from memory for a while. Nothing is stored.",
 					route: "page-stats",
 					input: pageStatsInput,
 					output: pageStatsOutput,
