@@ -8,6 +8,7 @@
 | [`@mosugi/emdash-plugin-og-image`](./packages/og-image) | Default Open Graph image (title and site name) for entries without one, rendered on Workers. |
 | [`@mosugi/emdash-plugin-mermaid`](./packages/mermaid) | Draws `mermaid` code blocks as diagrams (like Notion): inline SVG rendered on the server in the site's colours, and MCP tools to check and place diagrams. |
 | [`@mosugi/emdash-plugin-cloudflare-web-analytics`](./packages/cloudflare-web-analytics) | Cloudflare Web Analytics for the site's writers, gated by EmDash roles instead of Cloudflare accounts: a site overview (top pages, referrers, countries, devices, browsers, Core Web Vitals), a dashboard widget, an entry editor panel, and MCP tools for the site and for one page. Read live from Cloudflare; nothing is stored. |
+| [`@mosugi/emdash-plugin-google-analytics`](./packages/google-analytics) | Google Analytics 4 for the site's writers, gated by EmDash roles instead of GA4 property access: a site overview (views, users, engagement, realtime users, top pages, sources, countries, devices, browsers), a dashboard widget, an entry editor panel, and MCP tools for the site and for one page, through a read-only service account. Read live from the Data API; nothing is stored. |
 
 ## Claude skills
 
