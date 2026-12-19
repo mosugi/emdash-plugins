@@ -1,0 +1,277 @@
+// Checks Site_Stats, Page_Stats, the memory cache, the admin page, the widget and the editor panel against a mocked plugin context. Run after `pnpm build`.
+import assert from "node:assert/strict";
+import { beforeEach, test } from "node:test";
+
+const { createPlugin, clearCache, metricKey, mergeRows, parseInsights, parseTarget, sameUrl, dashboardUrl } = await import(
+  new URL("../dist/index.js", import.meta.url).href
+);
+
+const friction = (name, url, pct, count) => ({
+  metricName: name,
+  information: [{ sessionsCount: "10", sessionsWithMetricPercentage: pct, sessionsWithoutMetricPercentage: 100 - pct, pagesViews: "12", subTotal: String(count), ...(url ? { Url: url } : {}) }],
+});
+
+// Without a dimension: one row per metric, plus a breakdown Clarity may add.
+const totals = [
+  { metricName: "Traffic", information: [{ totalSessionCount: "120", totalBotSessionCount: "20", distinctUserCount: "80", pagesPerSessionPercentage: 1.5 }] },
+  { metricName: "ScrollDepth", information: [{ averageScrollDepth: 62.5 }] },
+  { metricName: "EngagementTime", information: [{ totalTime: "95", activeTime: "40" }] },
+  friction("RageClickCount", null, 2.5, 3),
+  friction("DeadClickCount", null, 10, 14),
+  { metricName: "Device", information: [{ name: "PC", sessionsCount: "70" }, { name: "Mobile", sessionsCount: "30" }] },
+];
+
+// dimension1=URL: one row per URL (query strings and trailing slashes vary).
+const byUrl = [
+  {
+    metricName: "Traffic",
+    information: [
+      { totalSessionCount: "40", totalBotSessionCount: "10", distinctUserCount: "25", pagesPerSessionPercentage: 1, Url: "https://example.com/posts/hello" },
+      { totalSessionCount: "10", totalBotSessionCount: "0", distinctUserCount: "8", pagesPerSessionPercentage: 2, Url: "https://example.com/posts/hello/?utm_source=x" },
+      { totalSessionCount: "60", totalBotSessionCount: "5", distinctUserCount: "50", pagesPerSessionPercentage: 1.2, Url: "https://example.com/" },
+      { totalSessionCount: "5", totalBotSessionCount: "0", distinctUserCount: "5", pagesPerSessionPercentage: 1, Url: "https://dojo.example.com/" },
+    ],
+  },
+  {
+    metricName: "ScrollDepth",
+    information: [
+      { averageScrollDepth: 80, Url: "https://example.com/posts/hello" },
+      { averageScrollDepth: 40, Url: "https://example.com/posts/hello/?utm_source=x" },
+    ],
+  },
+  { metricName: "EngagementTime", information: [{ totalTime: "100", activeTime: "50", Url: "https://example.com/posts/hello" }] },
+  friction("RageClickCount", "https://example.com/posts/hello", 5, 2),
+];
+
+function makeCtx(input, { settings = { apiToken: "tok" }, status = 200, publicUrl = "https://example.com/posts/hello", ui } = {}) {
+  const calls = [];
+  const ctx = {
+    input,
+    ui,
+    log: { info() {}, warn() {} },
+    settings: { get: async (key) => settings[key] ?? null },
+    http: {
+      fetch: async (url, init) => {
+        calls.push({ url: new URL(url), init });
+        const body = new URL(url).searchParams.get("dimension1") === "URL" ? byUrl : totals;
+        return new Response(status === 200 ? JSON.stringify(body) : "", { status, headers: { "content-type": "application/json" } });
+      },
+    },
+    content: { getPublicUrl: async () => publicUrl },
+  };
+  return { ctx, calls };
+}
+
+beforeEach(() => clearCache());
+
+test("helpers", () => {
+  assert.equal(metricKey("Rage Click Count"), "rageclickcount");
+  assert.equal(metricKey("Country/Region"), "countryregion");
+  assert.deepEqual(parseTarget("https://Example.com/posts/a?x=1#y"), { host: "example.com", path: "/posts/a" });
+  assert.deepEqual(parseTarget("/posts/a", "example.com"), { host: "example.com", path: "/posts/a" });
+  assert.equal(parseTarget("posts/a"), null);
+  assert.ok(sameUrl("https://example.com/posts/a/?utm=1", { host: "example.com", path: "/posts/a" }));
+  assert.ok(sameUrl("https://example.com/posts/a", { host: null, path: "/posts/a/" }));
+  assert.ok(!sameUrl("https://dojo.example.com/posts/a", { host: "example.com", path: "/posts/a" }));
+  assert.ok(!sameUrl("https://example.com/posts/ab", { host: "example.com", path: "/posts/a" }));
+  assert.equal(dashboardUrl(null), undefined);
+  assert.equal(dashboardUrl("abc123"), "https://clarity.microsoft.com/projects/view/abc123/dashboard");
+});
+
+test("parseInsights accepts the docs' spellings too", () => {
+  const parsed = parseInsights(
+    [{ metricName: "Traffic", information: [{ totalSessionCount: "9554", totalBotSessionCount: "8369", distantUserCount: "189733", PagesPerSessionPercentage: 1.0931 }] }, { metricName: "Scroll Depth", information: [{ averageScrollDepth: 50 }] }],
+    0,
+  );
+  const row = parsed.rows.get("");
+  assert.equal(row.sessions, 1185);
+  assert.equal(row.users, 189733);
+  assert.equal(row.pagesPerSession, 1.0931);
+  assert.equal(row.scrollDepth, 50);
+  assert.equal(parseInsights({ message: "nope" }, 0).ok, false);
+});
+
+test("mergeRows adds counts and weighs averages by sessions", () => {
+  const parsed = parseInsights(byUrl, 0);
+  const merged = mergeRows([parsed.rows.get("https://example.com/posts/hello"), parsed.rows.get("https://example.com/posts/hello/?utm_source=x")]);
+  assert.equal(merged.sessions, 40);
+  assert.equal(merged.users, 33);
+  // 80 over 40 sessions (bots included) and 40 over 10.
+  assert.equal(merged.scrollDepth, 72);
+  assert.equal(merged.frictions.rageClicks.count, 2);
+  assert.equal(merged.frictions.rageClicks.sessionsPercentage, 5);
+});
+
+test("Site_Stats asks twice, shapes the answer and filters pages by host", async () => {
+  const plugin = createPlugin({ hostname: "example.com", projectId: "proj" }, { env: {} });
+  const { ctx, calls } = makeCtx({ days: 2 });
+  const out = await plugin.routes["site-stats"].handler(ctx);
+  assert.equal(out.ok, true, JSON.stringify(out));
+  assert.equal(calls.length, 2);
+  for (const call of calls) {
+    assert.equal(call.url.origin + call.url.pathname, "https://www.clarity.ms/export-data/api/v1/project-live-insights");
+    assert.equal(call.url.searchParams.get("numOfDays"), "2");
+    assert.equal(call.init.headers.authorization, "Bearer tok");
+  }
+  assert.deepEqual(calls.map((c) => c.url.searchParams.get("dimension1")), [null, "URL"]);
+  assert.equal(out.sessions, 100);
+  assert.equal(out.botSessions, 20);
+  assert.equal(out.users, 80);
+  assert.equal(out.scrollDepth, 62.5);
+  assert.equal(out.activeTime, 40);
+  assert.equal(out.frictions.deadClicks.sessionsPercentage, 10);
+  assert.equal(out.frictions.deadClicks.count, 14);
+  assert.equal(out.frictions.quickbacks.sessionsPercentage, null);
+  assert.deepEqual(out.breakdowns.Device, [{ name: "PC", count: 70 }, { name: "Mobile", count: 30 }]);
+  assert.deepEqual(out.pages.map((p) => p.url), ["https://example.com/", "https://example.com/posts/hello", "https://example.com/posts/hello/?utm_source=x"]);
+  assert.equal(out.dashboardUrl, "https://clarity.microsoft.com/projects/view/proj/dashboard");
+  assert.equal(out.cached, false);
+});
+
+test("answers are reused from memory, and Page_Stats shares the page request", async () => {
+  const plugin = createPlugin({}, { env: {} });
+  const first = makeCtx({ days: 3 });
+  await plugin.routes["site-stats"].handler(first.ctx);
+  const again = makeCtx({ days: 3 });
+  const out = await plugin.routes["site-stats"].handler(again.ctx);
+  assert.equal(again.calls.length, 0);
+  assert.equal(out.cached, true);
+
+  const page = makeCtx({ url: "https://example.com/posts/hello/", days: 3 });
+  const stats = await plugin.routes["page-stats"].handler(page.ctx);
+  assert.equal(page.calls.length, 0);
+  assert.equal(stats.ok, true);
+  assert.equal(stats.sessions, 40);
+  assert.deepEqual(stats.urls, ["https://example.com/posts/hello", "https://example.com/posts/hello/?utm_source=x"]);
+
+  // Another period is another request.
+  const other = makeCtx({ url: "/posts/hello", days: 1 });
+  await plugin.routes["page-stats"].handler(other.ctx);
+  assert.equal(other.calls.length, 1);
+});
+
+test("the cache expires, and cacheMinutes 0 turns it off", async () => {
+  let now = 1_000_000;
+  const plugin = createPlugin({ cacheMinutes: 30 }, { env: {}, now: () => now });
+  await plugin.routes["page-stats"].handler(makeCtx({ url: "/posts/hello" }).ctx);
+  now += 29 * 60_000;
+  const fresh = makeCtx({ url: "/posts/hello" });
+  await plugin.routes["page-stats"].handler(fresh.ctx);
+  assert.equal(fresh.calls.length, 0);
+  now += 2 * 60_000;
+  const stale = makeCtx({ url: "/posts/hello" });
+  await plugin.routes["page-stats"].handler(stale.ctx);
+  assert.equal(stale.calls.length, 1);
+
+  const off = createPlugin({ cacheMinutes: 0 }, { env: {} });
+  await off.routes["page-stats"].handler(makeCtx({ url: "/posts/hello" }).ctx);
+  const b = makeCtx({ url: "/posts/hello" });
+  await off.routes["page-stats"].handler(b.ctx);
+  assert.equal(b.calls.length, 1);
+});
+
+test("a page Clarity has no record of comes back empty", async () => {
+  const plugin = createPlugin({}, { env: {} });
+  const out = await plugin.routes["page-stats"].handler(makeCtx({ url: "https://example.com/posts/none" }).ctx);
+  assert.equal(out.ok, true);
+  assert.deepEqual(out.urls, []);
+  assert.equal(out.sessions, 0);
+});
+
+test("the token comes from the settings page or a Workers secret", async () => {
+  const plugin = createPlugin({ apiTokenEnv: "MY_TOKEN" }, { env: { MY_TOKEN: "env-tok" } });
+  const { ctx, calls } = makeCtx({ url: "/" }, { settings: {} });
+  ctx.settings.get = async (key) => {
+    if (key === "apiToken") throw new Error("no encryption key");
+    return null;
+  };
+  const out = await plugin.routes["page-stats"].handler(ctx);
+  assert.equal(out.ok, true);
+  assert.equal(calls[0].init.headers.authorization, "Bearer env-tok");
+});
+
+test("missing configuration, bad input and Clarity errors", async () => {
+  const plugin = createPlugin({}, { env: {} });
+  const none = makeCtx({ url: "/" }, { settings: {} });
+  assert.equal((await plugin.routes["page-stats"].handler(none.ctx)).error, "NOT_CONFIGURED");
+  assert.equal(none.calls.length, 0);
+
+  assert.equal((await plugin.routes["page-stats"].handler(makeCtx({ days: 3 }).ctx)).error, "INVALID_INPUT");
+  assert.equal((await plugin.routes["site-stats"].handler(makeCtx({ days: 7 }).ctx)).error, "INVALID_INPUT");
+  assert.equal((await plugin.routes["page-stats"].handler(makeCtx({ url: "posts/a" }).ctx)).error, "INVALID_URL");
+
+  const limited = await plugin.routes["site-stats"].handler(makeCtx({}, { status: 429 }).ctx);
+  assert.equal(limited.error, "RATE_LIMITED");
+  const denied = await plugin.routes["site-stats"].handler(makeCtx({}, { status: 401 }).ctx);
+  assert.equal(denied.error, "CLARITY_ERROR");
+  assert.match(denied.message, /401/);
+
+  const unpublished = makeCtx({ collection: "posts", id: "1" }, { publicUrl: null });
+  assert.equal((await plugin.routes["page-stats"].handler(unpublished.ctx)).error, "NO_PUBLIC_URL");
+});
+
+test("opening the admin page fetches nothing; a button does", async () => {
+  const plugin = createPlugin({}, { env: {} });
+  const open = makeCtx({ type: "page_load", page: "/" });
+  const page = await plugin.routes.admin.handler(open.ctx);
+  assert.equal(open.calls.length, 0);
+  const button = page.blocks.flatMap((b) => b.elements ?? []).find((e) => e.label?.includes("取得"));
+  assert.ok(button, JSON.stringify(page.blocks));
+  assert.equal(button.action_id, "site_period");
+
+  const press = makeCtx({ type: "block_action", action_id: "site_period", value: 3 });
+  const shown = await plugin.routes.admin.handler(press.ctx);
+  assert.equal(press.calls.length, 2);
+  const json = JSON.stringify(shown.blocks);
+  assert.match(json, /セッション/);
+  assert.match(json, /レイジクリック/);
+  assert.match(json, /1日10回/);
+  assert.ok(shown.blocks.some((b) => b.type === "table" && b.page_action_id === "pages"));
+
+  // Reopening now shows the kept answer without asking Clarity.
+  const reopen = makeCtx({ type: "page_load", page: "/" });
+  const kept = await plugin.routes.admin.handler(reopen.ctx);
+  assert.equal(reopen.calls.length, 0);
+  assert.ok(kept.blocks.some((b) => b.type === "table" && b.page_action_id === "pages"));
+
+  // Drill-down to a page from the table uses the kept page request.
+  const drill = makeCtx({ type: "block_action", action_id: "page", value: { target: "https://example.com/posts/hello", days: 3 } });
+  const one = await plugin.routes.admin.handler(drill.ctx);
+  assert.equal(drill.calls.length, 0);
+  assert.match(JSON.stringify(one.blocks), /example\.com\/posts\/hello/);
+});
+
+test("the widget and the editor panel wait for a press", async () => {
+  const plugin = createPlugin({}, { env: {} });
+  const w = makeCtx({ type: "page_load", page: "widget:overview" });
+  const before = await plugin.routes.admin.handler(w.ctx);
+  assert.equal(w.calls.length, 0);
+  assert.match(JSON.stringify(before.blocks), /widget_fetch/);
+  const wp = makeCtx({ type: "block_action", action_id: "widget_fetch", value: 3 });
+  const after = await plugin.routes.admin.handler(wp.ctx);
+  assert.equal(wp.calls.length, 2);
+  assert.ok(after.blocks.some((b) => b.type === "stats"));
+
+  clearCache();
+  const ui = { entry: { collection: "posts", id: "1" } };
+  const e = makeCtx({ type: "page_load" }, { ui });
+  const panel = await plugin.routes["editor-panel"].handler(e.ctx);
+  assert.equal(e.calls.length, 0);
+  assert.match(JSON.stringify(panel.blocks), /"fetch"/);
+  const ep = makeCtx({ type: "block_action", action_id: "fetch", value: 2 }, { ui });
+  const shown = await plugin.routes["editor-panel"].handler(ep.ctx);
+  assert.equal(ep.calls.length, 1);
+  assert.equal(ep.calls[0].url.searchParams.get("dimension1"), "URL");
+  assert.match(JSON.stringify(shown.blocks), /セッション/);
+
+  const unpublished = makeCtx({ type: "page_load" }, { ui, publicUrl: null });
+  assert.match(JSON.stringify((await plugin.routes["editor-panel"].handler(unpublished.ctx)).blocks), /公開すると/);
+});
+
+test("the MCP tools are declared", () => {
+  const plugin = createPlugin();
+  assert.deepEqual(Object.keys(plugin.mcp.tools).sort(), ["Page_Stats", "Site_Stats"]);
+  assert.equal(plugin.mcp.tools.Site_Stats.route, "site-stats");
+  assert.equal(plugin.mcp.tools.Page_Stats.destructive, false);
+  assert.deepEqual(plugin.allowedHosts, ["www.clarity.ms"]);
+});
