@@ -94,8 +94,8 @@ export interface PageStats {
 }
 
 export interface VitalStat {
-	/** 75th percentile: milliseconds for LCP and INP, a unitless score for CLS. */
-	p75: number;
+	/** 75th percentile: milliseconds for LCP and INP, a unitless score for CLS. Null when Cloudflare has no value (it returns a negative number, e.g. CLS and INP outside Chromium). */
+	p75: number | null;
 	good: number;
 	needsImprovement: number;
 	poor: number;
@@ -290,8 +290,9 @@ export function shapeStats(data: unknown, args: { host: string | null; path: str
 function vital(group: Record<string, unknown>, quantile: string, prefix: string, scale: number): VitalStat {
 	const quantiles = isRecord(group.quantiles) ? group.quantiles : {};
 	const sum = isRecord(group.sum) ? group.sum : {};
+	const raw = num(quantiles[quantile]);
 	return {
-		p75: Math.round((num(quantiles[quantile]) / scale) * 1000) / 1000,
+		p75: raw < 0 ? null : Math.round((raw / scale) * 1000) / 1000,
 		good: num(sum[`${prefix}Good`]),
 		needsImprovement: num(sum[`${prefix}NeedsImprovement`]),
 		poor: num(sum[`${prefix}Poor`]),
@@ -523,13 +524,14 @@ function share(stat: VitalStat): string {
 }
 
 function vitalsBlock(vitals: NonNullable<SiteStats["vitals"]>): Record<string, unknown> {
-	const lcp = vitals.lcp.p75 >= 1000 ? `${(vitals.lcp.p75 / 1000).toFixed(2)} 秒` : `${Math.round(vitals.lcp.p75)} ms`;
+	const show = (value: number | null, format: (v: number) => string) => (value === null ? "データなし" : format(value));
+	const lcp = show(vitals.lcp.p75, (v) => (v >= 1000 ? `${(v / 1000).toFixed(2)} 秒` : `${Math.round(v)} ms`));
 	return {
 		type: "stats",
 		items: [
 			{ label: "LCP（p75）", value: lcp, description: share(vitals.lcp) },
-			{ label: "INP（p75）", value: `${Math.round(vitals.inp.p75)} ms`, description: share(vitals.inp) },
-			{ label: "CLS（p75）", value: vitals.cls.p75.toFixed(2), description: share(vitals.cls) },
+			{ label: "INP（p75）", value: show(vitals.inp.p75, (v) => `${Math.round(v)} ms`), description: share(vitals.inp) },
+			{ label: "CLS（p75）", value: show(vitals.cls.p75, (v) => v.toFixed(2)), description: share(vitals.cls) },
 		],
 	};
 }
@@ -681,7 +683,7 @@ const siteStatsInput = z.object({
 });
 
 const countRows = (field: string) => z.array(z.object({ [field]: z.string(), pageviews: z.number() }));
-const vitalStat = z.object({ p75: z.number(), good: z.number(), needsImprovement: z.number(), poor: z.number() });
+const vitalStat = z.object({ p75: z.number().nullable(), good: z.number(), needsImprovement: z.number(), poor: z.number() });
 
 const siteStatsOutput = z.object({
 	ok: z.boolean(),
@@ -780,7 +782,7 @@ export function createPlugin(options: WebAnalyticsOptions = {}, deps: Deps = {})
 			tools: {
 				Site_Stats: {
 					description:
-						"Cloudflare Web Analytics for the whole site, read live (nothing is stored): pageviews, visits and a daily series over the last `days` days, the top pages (host and path), referrer hosts, countries, device types and browsers, and Core Web Vitals at the 75th percentile (LCP and INP in milliseconds, CLS as a score) with good / needs-improvement / poor sample counts (vitals is null without samples). Counts only the configured hostname when one is set, otherwise every host of the site tag. Use Page_Stats for one page. Counts are sampled estimates (often multiples of 10), bots excluded, days in UTC.",
+						"Cloudflare Web Analytics for the whole site, read live (nothing is stored): pageviews, visits and a daily series over the last `days` days, the top pages (host and path), referrer hosts, countries, device types and browsers, and Core Web Vitals at the 75th percentile (LCP and INP in milliseconds, CLS as a score) with good / needs-improvement / poor sample counts (vitals is null without samples; a p75 is null when Cloudflare has no value for it, as for CLS and INP outside Chromium). Counts only the configured hostname when one is set, otherwise every host of the site tag. Use Page_Stats for one page. Counts are sampled estimates (often multiples of 10), bots excluded, days in UTC.",
 					route: "site-stats",
 					input: siteStatsInput,
 					output: siteStatsOutput,

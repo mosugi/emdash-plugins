@@ -119,7 +119,8 @@ The answer has `pageviews`, `visits`, `daily`, `pages` (`host`, `path`,
 `pageviews`, `visits`), `referrers`, `countries`, `devices`, `browsers`, and
 `vitals` with `lcp`, `inp` and `cls`: each has `p75` (milliseconds for LCP and
 INP, a score for CLS) and the `good`, `needsImprovement` and `poor` sample
-counts. `vitals` is `null` when Cloudflare has no samples. With a hostname set,
+counts. `vitals` is `null` when Cloudflare has no samples, and a `p75` is `null`
+when Cloudflare has no value for it. With a hostname set,
 only that host is counted.
 
 ### `cloudflare-web-analytics__Page_Stats`
@@ -147,6 +148,7 @@ A path is matched with and without a trailing slash.
   Cloudflare account, read-only; the plugin only asks for Web Analytics.
 - Core Web Vitals come from the same beacon. LCP and INP are shown in
   milliseconds or seconds, CLS as a score; "良好" is the share of samples
-  Cloudflare rates good.
+  Cloudflare rates good. CLS and INP are only measured in Chromium browsers;
+  without such samples the admin page shows "データなし".
 - Cloudflare keeps Web Analytics data for about six months and answers up to
   about three months per query, hence the 90-day limit.

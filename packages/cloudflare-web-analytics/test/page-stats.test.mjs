@@ -284,3 +284,18 @@ test("editor panel shows the entry's stats, and waits for a saved, published ent
   const from = Date.parse(calls[0].body.variables.filter.AND[1].datetime_geq);
   assert.ok(Math.abs(Date.now() - from - 7 * 86_400_000) < 60_000);
 });
+
+test("a Web Vitals percentile Cloudflare cannot give is null, not a score", async () => {
+  const plugin = createPlugin({}, { env: {} });
+  const partial = structuredClone(site);
+  partial.data.viewer.accounts[0].vitals[0].quantiles = { largestContentfulPaintP75: 499000, interactionToNextPaintP75: -1, cumulativeLayoutShiftP75: -1 };
+  const json = makeCtx({}, { settings: configured, response: partial });
+  const out = await plugin.routes["site-stats"].handler(json.ctx);
+  assert.equal(out.vitals.lcp.p75, 499);
+  assert.equal(out.vitals.inp.p75, null);
+  assert.equal(out.vitals.cls.p75, null);
+
+  const page = makeCtx({ type: "page_load", page: "/" }, { settings: configured, response: partial });
+  const blocks = (await plugin.routes.admin.handler(page.ctx)).blocks.filter((b) => b.type === "stats");
+  assert.deepEqual(blocks[1].items.map((i) => i.value), ["499 ms", "データなし", "データなし"]);
+});
