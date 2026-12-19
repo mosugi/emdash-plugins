@@ -7,6 +7,7 @@
 | [`@mosugi/emdash-plugin-external-media`](./packages/external-media) | Import images from allowed URLs (e.g. Canva exports), or files sent to a one-time upload URL (e.g. draw.io PNGs from a sandbox), into the media library, replace media files in place keeping their id, and place images in Portable Text bodies, as MCP tools. |
 | [`@mosugi/emdash-plugin-og-image`](./packages/og-image) | Default Open Graph image (title and site name) for entries without one, rendered on Workers. |
 | [`@mosugi/emdash-plugin-mermaid`](./packages/mermaid) | Draws `mermaid` code blocks as diagrams (like Notion): inline SVG rendered on the server in the site's colours, and MCP tools to check and place diagrams. |
+| [`@mosugi/emdash-plugin-cloudflare-web-analytics`](./packages/cloudflare-web-analytics) | Cloudflare Web Analytics for one page (pageviews, visits, referrers, countries), read live from Cloudflare as an MCP tool, an admin page and an entry editor panel. Nothing is stored. |
 
 ## Claude skills
 

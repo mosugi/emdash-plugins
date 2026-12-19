@@ -1,0 +1,51 @@
+{
+  "name": "@mosugi/emdash-plugin-cloudflare-web-analytics",
+  "version": "0.1.0",
+  "description": "EmDash plugin that reads Cloudflare Web Analytics for one page (pageviews, visits, referrers, countries) on demand, as an MCP tool, an admin page and an entry editor panel. Nothing is stored.",
+  "type": "module",
+  "author": "mosugi",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/mosugi/emdash-plugins.git",
+    "directory": "packages/cloudflare-web-analytics"
+  },
+  "bugs": {
+    "url": "https://github.com/mosugi/emdash-plugins/issues"
+  },
+  "homepage": "https://github.com/mosugi/emdash-plugins/tree/main/packages/cloudflare-web-analytics#readme",
+  "keywords": ["emdash", "emdash-plugin", "astro", "cloudflare", "web-analytics", "mcp"],
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "files": ["dist"],
+  "scripts": {
+    "build": "tsdown",
+    "prepack": "tsdown",
+    "typecheck": "tsc -p tsconfig.json",
+    "test": "node --test test/*.test.mjs"
+  },
+  "publishConfig": {
+    "access": "public",
+    "provenance": true,
+    "exports": {
+      ".": {
+        "types": "./dist/index.d.ts",
+        "default": "./dist/index.js"
+      }
+    }
+  },
+  "peerDependencies": {
+    "astro": ">=6.0.0",
+    "emdash": "^1.5.0"
+  },
+  "devDependencies": {
+    "astro": "^7.3.2",
+    "emdash": "^1.5.0",
+    "tsdown": "^0.23.7",
+    "typescript": "^5.9.3"
+  },
+  "engines": {
+    "node": ">=22.16"
+  }
+}
