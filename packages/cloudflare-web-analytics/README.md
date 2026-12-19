@@ -17,12 +17,22 @@ each time you look. Nothing is stored in the site's database.
   chart and the top 5 pages of the last 7 days.
 - **Entry editor panel** "閲覧数": the numbers for the entry being edited, once it
   is published.
-- **MCP tool** `cloudflare-web-analytics__Page_Stats`: give a URL, a path or an
-  entry (collection and id) and a period, get one page's numbers as JSON. Claude
-  and other MCP clients connected to the site can use it.
+- **MCP tools** `cloudflare-web-analytics__Site_Stats` (the site overview) and
+  `cloudflare-web-analytics__Page_Stats` (one URL, path or entry), as JSON.
+  Claude and other MCP clients connected to the site can use them.
 
 It covers the main numbers, not everything the Cloudflare dashboard has (no
 filters, comparisons or per-page Web Vitals); open the dashboard for those.
+
+## Why not just the Cloudflare dashboard or Cloudflare's own MCP server
+
+Both need a Cloudflare account on the site's Cloudflare account, and Cloudflare
+roles don't separate Web Analytics from the rest of the account, so giving
+writers access to the numbers means managing Cloudflare members and permissions
+for them. With this plugin the site holds one read-only token, and who sees the
+numbers follows EmDash's own roles: every screen and MCP tool needs
+`content:read_drafts` (contributors and up). Subscribers can't see them, and
+nobody needs a Cloudflare login.
 
 The site must already send Web Analytics data (the JS beacon, or automatic setup
 for a proxied hostname). Counts are sampled estimates from Cloudflare, often in
@@ -96,9 +106,23 @@ Then give it to the plugin in one of two ways:
 The settings page value is used when it is set and readable; otherwise the
 Workers secret.
 
-## MCP tool
+## MCP tools
 
-`cloudflare-web-analytics__Page_Stats`
+### `cloudflare-web-analytics__Site_Stats`
+
+| Input | |
+| --- | --- |
+| `days` | 1 to 90, default 30. The period ends now. |
+| `top` | Rows for pages, referrers, countries, devices and browsers, 1 to 20, default 10. |
+
+The answer has `pageviews`, `visits`, `daily`, `pages` (`host`, `path`,
+`pageviews`, `visits`), `referrers`, `countries`, `devices`, `browsers`, and
+`vitals` with `lcp`, `inp` and `cls`: each has `p75` (milliseconds for LCP and
+INP, a score for CLS) and the `good`, `needsImprovement` and `poor` sample
+counts. `vitals` is `null` when Cloudflare has no samples. With a hostname set,
+only that host is counted.
+
+### `cloudflare-web-analytics__Page_Stats`
 
 | Input | |
 | --- | --- |
@@ -119,6 +143,8 @@ A path is matched with and without a trailing slash.
 
 - The plugin needs `network:request` (only to `api.cloudflare.com`) and
   `content:read` (to find an entry's public URL).
+- The token's Account Analytics Read covers every analytics dataset of the
+  Cloudflare account, read-only; the plugin only asks for Web Analytics.
 - Core Web Vitals come from the same beacon. LCP and INP are shown in
   milliseconds or seconds, CLS as a score; "良好" is the share of samples
   Cloudflare rates good.

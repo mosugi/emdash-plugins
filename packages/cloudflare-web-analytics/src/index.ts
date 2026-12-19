@@ -9,8 +9,13 @@
  *   that page's numbers.
  * - Dashboard widget: the last 7 days and the top pages.
  * - Entry editor panel: the entry being edited (once published).
+ * - MCP tool `cloudflare-web-analytics__Site_Stats`: the site overview as JSON.
  * - MCP tool `cloudflare-web-analytics__Page_Stats`: pageviews, visits, a daily
  *   series, top referrers and countries for a URL, a path, or an entry.
+ *
+ * Every route needs EmDash's content:read_drafts permission (contributors and up),
+ * so the site's writers can see the numbers, in the admin or through MCP, without
+ * a Cloudflare account. Subscribers can't.
  *
  * Configuration: account ID, site tag and an optional hostname, from the plugin's
  * settings page or the descriptor options; an API token with Account Analytics Read,
@@ -670,6 +675,34 @@ const pageStatsInput = z
 		message: "Give url, or collection and id.",
 	});
 
+const siteStatsInput = z.object({
+	days: z.number().int().min(1).max(MAX_DAYS).default(DEFAULT_DAYS).describe(`Days back from now, 1-${MAX_DAYS}.`),
+	top: z.number().int().min(1).max(20).default(10).describe("How many rows to return for pages, referrers, countries, devices and browsers."),
+});
+
+const countRows = (field: string) => z.array(z.object({ [field]: z.string(), pageviews: z.number() }));
+const vitalStat = z.object({ p75: z.number(), good: z.number(), needsImprovement: z.number(), poor: z.number() });
+
+const siteStatsOutput = z.object({
+	ok: z.boolean(),
+	error: z.string().optional(),
+	message: z.string().optional(),
+	host: z.string().nullable().optional(),
+	days: z.number().optional(),
+	from: z.string().optional(),
+	to: z.string().optional(),
+	pageviews: z.number().optional(),
+	visits: z.number().optional(),
+	daily: z.array(z.object({ date: z.string(), pageviews: z.number(), visits: z.number() })).optional(),
+	pages: z.array(z.object({ host: z.string(), path: z.string(), pageviews: z.number(), visits: z.number() })).optional(),
+	referrers: countRows("source").optional(),
+	countries: countRows("country").optional(),
+	devices: countRows("device").optional(),
+	browsers: countRows("browser").optional(),
+	vitals: z.object({ samples: z.number(), lcp: vitalStat, inp: vitalStat, cls: vitalStat }).nullable().optional(),
+	note: z.string().optional(),
+});
+
 const pageStatsOutput = z.object({
 	ok: z.boolean(),
 	error: z.string().optional(),
@@ -713,19 +746,29 @@ export function createPlugin(options: WebAnalyticsOptions = {}, deps: Deps = {})
 			admin: {
 				methods: ["POST"],
 				request: { body: "json" },
-				permission: "content:read",
+				permission: "content:read_drafts",
 				handler: async (ctx) => adminPage(ctx, options, deps),
 			},
 			"editor-panel": {
 				methods: ["POST"],
 				request: { body: "json" },
-				permission: "content:read",
+				permission: "content:read_drafts",
 				handler: async (ctx) => editorPanel(ctx, options, deps),
+			},
+			"site-stats": {
+				methods: ["POST"],
+				request: { body: "json" },
+				permission: "content:read_drafts",
+				handler: async (ctx): Promise<SiteStats | Failure> => {
+					const parsed = siteStatsInput.safeParse(ctx.input ?? {});
+					if (!parsed.success) return fail("INVALID_INPUT", parsed.error.issues[0]?.message ?? "Invalid input");
+					return siteStats(ctx, options, deps, parsed.data.days, parsed.data.top);
+				},
 			},
 			"page-stats": {
 				methods: ["POST"],
 				request: { body: "json" },
-				permission: "content:read",
+				permission: "content:read_drafts",
 				handler: async (ctx): Promise<PageStats | Failure> => {
 					const parsed = pageStatsInput.safeParse(ctx.input);
 					if (!parsed.success) return fail("INVALID_INPUT", parsed.error.issues[0]?.message ?? "Invalid input");
@@ -735,6 +778,14 @@ export function createPlugin(options: WebAnalyticsOptions = {}, deps: Deps = {})
 		},
 		mcp: {
 			tools: {
+				Site_Stats: {
+					description:
+						"Cloudflare Web Analytics for the whole site, read live (nothing is stored): pageviews, visits and a daily series over the last `days` days, the top pages (host and path), referrer hosts, countries, device types and browsers, and Core Web Vitals at the 75th percentile (LCP and INP in milliseconds, CLS as a score) with good / needs-improvement / poor sample counts (vitals is null without samples). Counts only the configured hostname when one is set, otherwise every host of the site tag. Use Page_Stats for one page. Counts are sampled estimates (often multiples of 10), bots excluded, days in UTC.",
+					route: "site-stats",
+					input: siteStatsInput,
+					output: siteStatsOutput,
+					destructive: false,
+				},
 				Page_Stats: {
 					description:
 						"Cloudflare Web Analytics for one page of this site, read live (nothing is stored): pageviews, visits, a daily series, top referrer hosts and countries over the last `days` days. Give url (a full URL or a path such as /posts/hello) or collection and id of an entry (its public URL is used; unpublished entries have none). A path without a host counts on the configured hostname, or on every host of the site tag when none is set. Counts are sampled estimates (often multiples of 10), bots excluded, days in UTC; small pages can show 0.",

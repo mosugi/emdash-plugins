@@ -1,4 +1,4 @@
-// Checks Page_Stats, the admin page, the dashboard widget and the editor panel against a mocked plugin context. Run after `pnpm build`.
+// Checks Site_Stats, Page_Stats, the admin page, the dashboard widget and the editor panel against a mocked plugin context. Run after `pnpm build`.
 import assert from "node:assert/strict";
 import { test } from "node:test";
 
@@ -166,6 +166,31 @@ test("Cloudflare errors are passed on with a hint for permission problems", asyn
   assert.equal(out.error, "CLOUDFLARE_ERROR");
   assert.match(out.message, /not authorized/);
   assert.match(out.message, /Account Analytics/);
+});
+
+test("Site_Stats returns the site overview as JSON", async () => {
+  const plugin = createPlugin({}, { env: {} });
+  assert.deepEqual(Object.keys(plugin.mcp.tools).sort(), ["Page_Stats", "Site_Stats"]);
+  const { ctx, calls } = makeCtx({ days: 7, top: 3 }, { settings: configured, response: site });
+  const out = await plugin.routes["site-stats"].handler(ctx);
+  assert.equal(out.ok, true, JSON.stringify(out));
+  assert.equal(calls[0].body.variables.top, 3);
+  assert.equal(out.pageviews, 250);
+  assert.equal(out.days, 7);
+  assert.deepEqual(out.pages[1], { host: "blog.example.com", path: "/posts/a", pageviews: 10, visits: 10 });
+  assert.deepEqual(out.devices, [{ device: "desktop", pageviews: 160 }]);
+  assert.deepEqual(out.vitals.lcp, { p75: 3244, good: 30, needsImprovement: 20, poor: 10 });
+  assert.equal(out.vitals.inp.p75, 64);
+  assert.equal(out.vitals.cls.p75, 0.05);
+
+  const defaults = makeCtx({}, { settings: configured, response: site });
+  const d = await plugin.routes["site-stats"].handler(defaults.ctx);
+  assert.equal(d.days, 30);
+  assert.equal(defaults.calls[0].body.variables.top, 10);
+
+  const bad = makeCtx({ days: 200 }, { settings: configured, response: site });
+  assert.equal((await plugin.routes["site-stats"].handler(bad.ctx)).error, "INVALID_INPUT");
+  assert.equal(bad.calls.length, 0);
 });
 
 test("admin page opens on the site overview for 30 days", async () => {
