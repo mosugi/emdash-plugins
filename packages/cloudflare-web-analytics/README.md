@@ -1,18 +1,28 @@
 # @mosugi/emdash-plugin-cloudflare-web-analytics
 
-EmDash native plugin that shows [Cloudflare Web Analytics](https://developers.cloudflare.com/web-analytics/)
-for one page of the site: pageviews, visits, a daily series, top referrers and
-countries. Numbers are read live from Cloudflare's
+EmDash native plugin that shows the main numbers of
+[Cloudflare Web Analytics](https://developers.cloudflare.com/web-analytics/)
+inside the EmDash admin: for the whole site, and for one page. Numbers are read
+live from Cloudflare's
 [GraphQL Analytics API](https://developers.cloudflare.com/analytics/graphql-api/)
-(dataset `rumPageloadEventsAdaptiveGroups`) each time you ask. Nothing is stored
-in the site's database.
+(datasets `rumPageloadEventsAdaptiveGroups` and `rumWebVitalsEventsAdaptiveGroups`)
+each time you look. Nothing is stored in the site's database.
 
-- **MCP tool** `cloudflare-web-analytics__Page_Stats`: give a URL, a path or an
-  entry (collection and id) and a period, get the numbers as JSON. Claude and
-  other MCP clients connected to the site can use it.
-- **Admin page** "Web Analytics": type a URL or path, pick 7, 30 or 90 days.
+- **Admin page** "Web Analytics": the whole site over 7, 30 or 90 days, with
+  pageviews, visits, a daily chart, top pages, referrers, countries, devices,
+  browsers and Core Web Vitals (LCP, INP and CLS at the 75th percentile, with the
+  share of good samples). Each top page has a button that opens its own numbers,
+  and a form takes any URL or path.
+- **Dashboard widget** "Web Analytics（直近7日）": pageviews, visits, a small
+  chart and the top 5 pages of the last 7 days.
 - **Entry editor panel** "閲覧数": the numbers for the entry being edited, once it
   is published.
+- **MCP tool** `cloudflare-web-analytics__Page_Stats`: give a URL, a path or an
+  entry (collection and id) and a period, get one page's numbers as JSON. Claude
+  and other MCP clients connected to the site can use it.
+
+It covers the main numbers, not everything the Cloudflare dashboard has (no
+filters, comparisons or per-page Web Vitals); open the dashboard for those.
 
 The site must already send Web Analytics data (the JS beacon, or automatic setup
 for a proxied hostname). Counts are sampled estimates from Cloudflare, often in
@@ -52,7 +62,7 @@ ones as options. A value on the settings page wins over the option.
 | --- | --- | --- |
 | Account ID | `accountId` | Your Cloudflare account ID. The dashboard shows it on the account home page and on the Workers & Pages overview. |
 | Site tag | `siteTag` | The Web Analytics site. Open the site under Analytics & Logs → Web Analytics; the address bar shows `siteTag~in=<site tag>`. It is not the `token` in the JS snippet. |
-| Hostname (optional) | `hostname` | The host to count when you give a path without a host, e.g. `example.com`. Leave it empty to count the path on every host of the site tag. A full URL always counts its own host. |
+| Hostname (optional) | `hostname` | The host to count, e.g. `example.com`. The site overview and the widget count only this host, and a path given without a host counts on it. Leave it empty to count every host of the site tag (top pages then show their host). A full URL always counts its own host. |
 | API token | `apiTokenEnv` (name of a Workers secret) | A Cloudflare API token that can read analytics, see below. |
 
 ```js
@@ -109,5 +119,8 @@ A path is matched with and without a trailing slash.
 
 - The plugin needs `network:request` (only to `api.cloudflare.com`) and
   `content:read` (to find an entry's public URL).
+- Core Web Vitals come from the same beacon. LCP and INP are shown in
+  milliseconds or seconds, CLS as a score; "良好" is the share of samples
+  Cloudflare rates good.
 - Cloudflare keeps Web Analytics data for about six months and answers up to
   about three months per query, hence the 90-day limit.

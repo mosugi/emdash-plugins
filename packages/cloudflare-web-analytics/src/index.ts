@@ -3,10 +3,14 @@
  * on demand. Nothing is stored: every call asks Cloudflare's GraphQL Analytics API
  * (dataset `rumPageloadEventsAdaptiveGroups`) and returns what it says.
  *
+ * - Admin page "Web Analytics": the whole site over 7, 30 or 90 days (pageviews,
+ *   visits, a daily chart, top pages, referrers, countries, devices, browsers and
+ *   Core Web Vitals), with a drill-down from a top page, or a typed URL or path, to
+ *   that page's numbers.
+ * - Dashboard widget: the last 7 days and the top pages.
+ * - Entry editor panel: the entry being edited (once published).
  * - MCP tool `cloudflare-web-analytics__Page_Stats`: pageviews, visits, a daily
  *   series, top referrers and countries for a URL, a path, or an entry.
- * - Admin page "Web Analytics": the same, for a URL or path typed into a form.
- * - Entry editor panel: the same, for the entry being edited (once published).
  *
  * Configuration: account ID, site tag and an optional hostname, from the plugin's
  * settings page or the descriptor options; an API token with Account Analytics Read,
@@ -31,13 +35,15 @@ const MAX_DAYS = 90;
 const DEFAULT_DAYS = 30;
 const DEFAULT_TOP = 5;
 const PERIODS = [7, 30, 90];
+const WIDGET_ID = "overview";
+const WIDGET_DAYS = 7;
 
 export interface WebAnalyticsOptions {
 	/** Cloudflare account ID. The settings page value wins when set. */
 	accountId?: string;
 	/** Web Analytics site tag. The settings page value wins when set. */
 	siteTag?: string;
-	/** Host to count when a path is given without one (e.g. "example.com"). Without it, a path counts on every host of the site tag. */
+	/** Host to count (e.g. "example.com"): the site overview counts only it, and a path given without a host counts on it. Without it, every host of the site tag is counted. */
 	hostname?: string;
 	/** Workers secret (env var) holding the API token, used when the settings page has none. Default CLOUDFLARE_WEB_ANALYTICS_API_TOKEN. */
 	apiTokenEnv?: string;
@@ -79,6 +85,34 @@ export interface PageStats {
 	/** Referrer hosts by pageviews; "(direct)" is no referrer. */
 	referrers: Array<{ source: string; pageviews: number }>;
 	countries: Array<{ country: string; pageviews: number }>;
+	note: string;
+}
+
+export interface VitalStat {
+	/** 75th percentile: milliseconds for LCP and INP, a unitless score for CLS. */
+	p75: number;
+	good: number;
+	needsImprovement: number;
+	poor: number;
+}
+
+export interface SiteStats {
+	ok: true;
+	/** Host counted, or null when every host of the site tag was counted. */
+	host: string | null;
+	days: number;
+	from: string;
+	to: string;
+	pageviews: number;
+	visits: number;
+	daily: Array<{ date: string; pageviews: number; visits: number }>;
+	pages: Array<{ host: string; path: string; pageviews: number; visits: number }>;
+	referrers: Array<{ source: string; pageviews: number }>;
+	countries: Array<{ country: string; pageviews: number }>;
+	devices: Array<{ device: string; pageviews: number }>;
+	browsers: Array<{ browser: string; pageviews: number }>;
+	/** Core Web Vitals, or null when Cloudflare has no samples for the range. */
+	vitals: { samples: number; lcp: VitalStat; inp: VitalStat; cls: VitalStat } | null;
 	note: string;
 }
 
@@ -138,7 +172,8 @@ export function pathVariants(path: string): string[] {
 	return [bare, `${bare}/`];
 }
 
-export function buildFilter(args: { siteTag: string; host: string | null; path: string; from: Date; to: Date }): Record<string, unknown> {
+/** Filter for one page, or for the whole site when path is null. */
+export function buildFilter(args: { siteTag: string; host: string | null; path: string | null; from: Date; to: Date }): Record<string, unknown> {
 	return {
 		AND: [
 			{ siteTag: args.siteTag },
@@ -146,7 +181,7 @@ export function buildFilter(args: { siteTag: string; host: string | null; path: 
 			{ datetime_lt: args.to.toISOString() },
 			{ bot: 0 },
 			...(args.host ? [{ requestHost: args.host }] : []),
-			{ requestPath_in: pathVariants(args.path) },
+			...(args.path ? [{ requestPath_in: pathVariants(args.path) }] : []),
 		],
 	};
 }
@@ -158,6 +193,25 @@ export const QUERY = `query PageStats($accountTag: string!, $filter: AccountRumP
       daily: rumPageloadEventsAdaptiveGroups(filter: $filter, limit: 100, orderBy: [date_ASC]) { count sum { visits } dimensions { date } }
       referrers: rumPageloadEventsAdaptiveGroups(filter: $filter, limit: $top, orderBy: [count_DESC]) { count dimensions { refererHost } }
       countries: rumPageloadEventsAdaptiveGroups(filter: $filter, limit: $top, orderBy: [count_DESC]) { count dimensions { countryName } }
+    }
+  }
+}`;
+
+export const SITE_QUERY = `query SiteStats($accountTag: string!, $filter: AccountRumPageloadEventsAdaptiveGroupsFilter_InputObject!, $vitalsFilter: AccountRumWebVitalsEventsAdaptiveGroupsFilter_InputObject!, $top: uint64!) {
+  viewer {
+    accounts(filter: { accountTag: $accountTag }) {
+      total: rumPageloadEventsAdaptiveGroups(filter: $filter, limit: 1) { count sum { visits } }
+      daily: rumPageloadEventsAdaptiveGroups(filter: $filter, limit: 100, orderBy: [date_ASC]) { count sum { visits } dimensions { date } }
+      pages: rumPageloadEventsAdaptiveGroups(filter: $filter, limit: $top, orderBy: [count_DESC]) { count sum { visits } dimensions { requestHost requestPath } }
+      referrers: rumPageloadEventsAdaptiveGroups(filter: $filter, limit: $top, orderBy: [count_DESC]) { count dimensions { refererHost } }
+      countries: rumPageloadEventsAdaptiveGroups(filter: $filter, limit: $top, orderBy: [count_DESC]) { count dimensions { countryName } }
+      devices: rumPageloadEventsAdaptiveGroups(filter: $filter, limit: $top, orderBy: [count_DESC]) { count dimensions { deviceType } }
+      browsers: rumPageloadEventsAdaptiveGroups(filter: $filter, limit: $top, orderBy: [count_DESC]) { count dimensions { userAgentBrowser } }
+      vitals: rumWebVitalsEventsAdaptiveGroups(filter: $vitalsFilter, limit: 1) {
+        count
+        quantiles { largestContentfulPaintP75 interactionToNextPaintP75 cumulativeLayoutShiftP75 }
+        sum { lcpGood lcpNeedsImprovement lcpPoor inpGood inpNeedsImprovement inpPoor clsGood clsNeedsImprovement clsPoor }
+      }
     }
   }
 }`;
@@ -180,19 +234,38 @@ function dim(group: Record<string, unknown>, key: string): string {
 	return isRecord(dimensions) && typeof dimensions[key] === "string" ? dimensions[key] : "";
 }
 
-/** Turn the GraphQL `data` into PageStats. */
-export function shapeStats(data: unknown, args: { host: string | null; path: string; days: number; from: Date; to: Date }): PageStats | Failure {
+function firstAccount(data: unknown): Record<string, unknown> | null {
 	const accounts = isRecord(data) && isRecord(data.viewer) ? data.viewer.accounts : undefined;
-	const account = Array.isArray(accounts) && isRecord(accounts[0]) ? accounts[0] : null;
-	if (!account) return fail("NO_ACCOUNT", "Cloudflare returned no data for this account ID. Check the account ID and that the token covers that account.");
-	const total = groups(account, "total")[0];
+	return Array.isArray(accounts) && isRecord(accounts[0]) ? accounts[0] : null;
+}
+
+const NO_ACCOUNT = "Cloudflare returned no data for this account ID. Check the account ID and that the token covers that account.";
+
+function visitsOf(group: Record<string, unknown> | undefined): number {
+	return num(isRecord(group?.sum) ? group.sum.visits : 0);
+}
+
+/** One row per UTC day from `from` up to `to`, days without data as 0. */
+function dailyRows(account: Record<string, unknown>, from: Date, to: Date): PageStats["daily"] {
 	const byDate = new Map(groups(account, "daily").map((g) => [dim(g, "date"), g]));
 	const daily: PageStats["daily"] = [];
-	for (let t = Date.parse(`${utcDate(args.from.getTime())}T00:00:00Z`); t < args.to.getTime(); t += DAY_MS) {
+	for (let t = Date.parse(`${utcDate(from.getTime())}T00:00:00Z`); t < to.getTime(); t += DAY_MS) {
 		const date = utcDate(t);
 		const g = byDate.get(date);
-		daily.push({ date, pageviews: num(g?.count), visits: num(isRecord(g?.sum) ? g.sum.visits : 0) });
+		daily.push({ date, pageviews: num(g?.count), visits: visitsOf(g) });
 	}
+	return daily;
+}
+
+function counted<K extends string>(account: Record<string, unknown>, key: string, dimension: string, field: K, empty: string) {
+	return groups(account, key).map((g) => ({ [field]: dim(g, dimension) || empty, pageviews: num(g.count) }) as Record<K, string> & { pageviews: number });
+}
+
+/** Turn the GraphQL `data` into PageStats. */
+export function shapeStats(data: unknown, args: { host: string | null; path: string; days: number; from: Date; to: Date }): PageStats | Failure {
+	const account = firstAccount(data);
+	if (!account) return fail("NO_ACCOUNT", NO_ACCOUNT);
+	const total = groups(account, "total")[0];
 	return {
 		ok: true,
 		host: args.host,
@@ -201,10 +274,55 @@ export function shapeStats(data: unknown, args: { host: string | null; path: str
 		from: args.from.toISOString(),
 		to: args.to.toISOString(),
 		pageviews: num(total?.count),
-		visits: num(isRecord(total?.sum) ? total.sum.visits : 0),
-		daily,
-		referrers: groups(account, "referrers").map((g) => ({ source: dim(g, "refererHost") || "(direct)", pageviews: num(g.count) })),
-		countries: groups(account, "countries").map((g) => ({ country: dim(g, "countryName") || "(unknown)", pageviews: num(g.count) })),
+		visits: visitsOf(total),
+		daily: dailyRows(account, args.from, args.to),
+		referrers: counted(account, "referrers", "refererHost", "source", "(direct)"),
+		countries: counted(account, "countries", "countryName", "country", "(unknown)"),
+		note: NOTE,
+	};
+}
+
+function vital(group: Record<string, unknown>, quantile: string, prefix: string, scale: number): VitalStat {
+	const quantiles = isRecord(group.quantiles) ? group.quantiles : {};
+	const sum = isRecord(group.sum) ? group.sum : {};
+	return {
+		p75: Math.round((num(quantiles[quantile]) / scale) * 1000) / 1000,
+		good: num(sum[`${prefix}Good`]),
+		needsImprovement: num(sum[`${prefix}NeedsImprovement`]),
+		poor: num(sum[`${prefix}Poor`]),
+	};
+}
+
+/** Turn the GraphQL `data` of SITE_QUERY into SiteStats. LCP and INP come in microseconds. */
+export function shapeSite(data: unknown, args: { host: string | null; days: number; from: Date; to: Date }): SiteStats | Failure {
+	const account = firstAccount(data);
+	if (!account) return fail("NO_ACCOUNT", NO_ACCOUNT);
+	const total = groups(account, "total")[0];
+	const vitalsGroup = groups(account, "vitals")[0];
+	const samples = num(vitalsGroup?.count);
+	return {
+		ok: true,
+		host: args.host,
+		days: args.days,
+		from: args.from.toISOString(),
+		to: args.to.toISOString(),
+		pageviews: num(total?.count),
+		visits: visitsOf(total),
+		daily: dailyRows(account, args.from, args.to),
+		pages: groups(account, "pages").map((g) => ({ host: dim(g, "requestHost"), path: dim(g, "requestPath") || "/", pageviews: num(g.count), visits: visitsOf(g) })),
+		referrers: counted(account, "referrers", "refererHost", "source", "(direct)"),
+		countries: counted(account, "countries", "countryName", "country", "(unknown)"),
+		devices: counted(account, "devices", "deviceType", "device", "(unknown)"),
+		browsers: counted(account, "browsers", "userAgentBrowser", "browser", "(unknown)"),
+		vitals:
+			vitalsGroup && samples > 0
+				? {
+						samples,
+						lcp: vital(vitalsGroup, "largestContentfulPaintP75", "lcp", 1000),
+						inp: vital(vitalsGroup, "interactionToNextPaintP75", "inp", 1000),
+						cls: vital(vitalsGroup, "cumulativeLayoutShiftP75", "cls", 1),
+					}
+				: null,
 		note: NOTE,
 	};
 }
@@ -234,7 +352,7 @@ async function workersEnv(deps: Deps): Promise<Record<string, unknown>> {
 async function loadConfig(ctx: RouteContext, options: WebAnalyticsOptions, deps: Deps): Promise<Config | Failure> {
 	const accountId = (await setting(ctx, "accountId")) ?? text(options.accountId);
 	const siteTag = (await setting(ctx, "siteTag")) ?? text(options.siteTag);
-	const hostname = (await setting(ctx, "hostname")) ?? text(options.hostname);
+	const hostname = ((await setting(ctx, "hostname")) ?? text(options.hostname))?.toLowerCase() ?? null;
 	const token = (await setting(ctx, "apiToken")) ?? text((await workersEnv(deps))[options.apiTokenEnv ?? DEFAULT_TOKEN_ENV]);
 	const missing = [!accountId && "account ID", !siteTag && "site tag", !token && "API token"].filter(Boolean);
 	if (!accountId || !siteTag || !token) {
@@ -243,23 +361,15 @@ async function loadConfig(ctx: RouteContext, options: WebAnalyticsOptions, deps:
 	return { accountId, siteTag, hostname, token };
 }
 
-async function fetchStats(
-	ctx: RouteContext,
-	config: Config,
-	target: { host: string | null; path: string },
-	days: number,
-	top: number,
-): Promise<PageStats | Failure> {
+/** POST a query to Cloudflare's GraphQL API; the `data` object, or a Failure. */
+async function graphql(ctx: RouteContext, config: Config, query: string, variables: Record<string, unknown>): Promise<{ data: unknown } | Failure> {
 	if (!ctx.http) return fail("NO_NETWORK", "The plugin has no network access (network:request).");
-	const to = new Date();
-	const from = new Date(to.getTime() - days * DAY_MS);
-	const filter = buildFilter({ siteTag: config.siteTag, host: target.host, path: target.path, from, to });
 	let response: Response;
 	try {
 		response = await ctx.http.fetch(GRAPHQL_URL, {
 			method: "POST",
 			headers: { authorization: `Bearer ${config.token}`, "content-type": "application/json" },
-			body: JSON.stringify({ query: QUERY, variables: { accountTag: config.accountId, filter, top: Math.max(top, 1) } }),
+			body: JSON.stringify({ query, variables: { accountTag: config.accountId, ...variables } }),
 		});
 	} catch (error) {
 		return fail("CLOUDFLARE_UNREACHABLE", `Could not reach Cloudflare: ${error instanceof Error ? error.message : String(error)}`);
@@ -272,9 +382,38 @@ async function fetchStats(
 		const hint = response.status === 401 || response.status === 403 ? " The token needs Account > Account Analytics > Read for this account." : "";
 		return fail("CLOUDFLARE_ERROR", `Cloudflare: ${message}.${hint}`);
 	}
-	const stats = shapeStats(isRecord(body) ? body.data : null, { host: target.host, path: target.path, days, from, to });
+	return { data: isRecord(body) ? body.data : null };
+}
+
+function range(days: number): { from: Date; to: Date } {
+	const to = new Date();
+	return { from: new Date(to.getTime() - days * DAY_MS), to };
+}
+
+async function fetchStats(
+	ctx: RouteContext,
+	config: Config,
+	target: { host: string | null; path: string },
+	days: number,
+	top: number,
+): Promise<PageStats | Failure> {
+	const { from, to } = range(days);
+	const filter = buildFilter({ siteTag: config.siteTag, host: target.host, path: target.path, from, to });
+	const result = await graphql(ctx, config, QUERY, { filter, top: Math.max(top, 1) });
+	if ("ok" in result) return result;
+	const stats = shapeStats(result.data, { host: target.host, path: target.path, days, from, to });
 	if (stats.ok && top === 0) return { ...stats, referrers: [], countries: [] };
 	return stats;
+}
+
+async function siteStats(ctx: RouteContext, options: WebAnalyticsOptions, deps: Deps, days: number, top: number): Promise<SiteStats | Failure> {
+	const config = await loadConfig(ctx, options, deps);
+	if ("ok" in config) return config;
+	const { from, to } = range(days);
+	const filter = buildFilter({ siteTag: config.siteTag, host: config.hostname, path: null, from, to });
+	const result = await graphql(ctx, config, SITE_QUERY, { filter, vitalsFilter: filter, top });
+	if ("ok" in result) return result;
+	return shapeSite(result.data, { host: config.hostname, days, from, to });
 }
 
 /** Resolve a URL, a path, or an entry to host and path. */
@@ -316,75 +455,152 @@ function label(stats: PageStats): string {
 	return `${stats.host ?? "（全ホスト）"}${stats.path}`;
 }
 
+const CONTEXT_NOTE = "Cloudflare Web Analytics の推定値（サンプリング、ボット除外、日付は UTC）。";
+
+function failureBlocks(failure: Failure): Blocks {
+	const settings = failure.error === "NOT_CONFIGURED";
+	return [
+		{ type: "banner", variant: "error", title: settings ? "設定が必要です" : "取得できませんでした", description: failure.message },
+		...(settings ? [{ type: "actions", elements: [{ type: "link", label: "設定を開く", target: { kind: "plugin-settings" } }] }] : []),
+	];
+}
+
+function totalsBlock(stats: { pageviews: number; visits: number; days: number }): Record<string, unknown> {
+	return {
+		type: "stats",
+		items: [
+			{ label: "閲覧数", value: stats.pageviews, description: `直近${stats.days}日` },
+			{ label: "訪問数", value: stats.visits, description: `直近${stats.days}日` },
+		],
+	};
+}
+
+function dailyChart(daily: PageStats["daily"], height: number): Record<string, unknown> {
+	return {
+		type: "chart",
+		config: {
+			chart_type: "timeseries",
+			style: "bar",
+			height,
+			series: [{ name: "閲覧数", data: daily.map((d) => [Date.parse(`${d.date}T00:00:00Z`), d.pageviews]) }],
+		},
+	};
+}
+
+function countTable(id: string, heading: string, field: string, rows: Array<Record<string, unknown>>): Record<string, unknown> {
+	return {
+		type: "table",
+		page_action_id: id,
+		columns: [
+			{ key: field, label: heading },
+			{ key: "pageviews", label: "閲覧数", format: "number" },
+		],
+		rows,
+		empty_text: "データがありません",
+	};
+}
+
 export function statsBlocks(stats: PageStats | Failure, compact = false): Blocks {
-	if (!stats.ok) {
-		const settings = stats.error === "NOT_CONFIGURED";
+	if (!stats.ok) return failureBlocks(stats);
+	const blocks: Blocks = [totalsBlock(stats), dailyChart(stats.daily, compact ? 160 : 260), countTable("referrers", "参照元", "source", stats.referrers)];
+	if (!compact) blocks.push(countTable("countries", "国", "country", stats.countries));
+	blocks.push({ type: "context", text: `${label(stats)}。${CONTEXT_NOTE}` });
+	return blocks;
+}
+
+function pageUrl(page: { host: string; path: string }): string {
+	return page.host ? `https://${page.host}${page.path}` : page.path;
+}
+
+function share(stat: VitalStat): string {
+	const all = stat.good + stat.needsImprovement + stat.poor;
+	return all > 0 ? `良好 ${Math.round((stat.good / all) * 100)}%` : "";
+}
+
+function vitalsBlock(vitals: NonNullable<SiteStats["vitals"]>): Record<string, unknown> {
+	const lcp = vitals.lcp.p75 >= 1000 ? `${(vitals.lcp.p75 / 1000).toFixed(2)} 秒` : `${Math.round(vitals.lcp.p75)} ms`;
+	return {
+		type: "stats",
+		items: [
+			{ label: "LCP（p75）", value: lcp, description: share(vitals.lcp) },
+			{ label: "INP（p75）", value: `${Math.round(vitals.inp.p75)} ms`, description: share(vitals.inp) },
+			{ label: "CLS（p75）", value: vitals.cls.p75.toFixed(2), description: share(vitals.cls) },
+		],
+	};
+}
+
+/** The site overview. Compact (the dashboard widget) shows totals, the chart and top pages. */
+export function siteBlocks(stats: SiteStats | Failure, compact = false): Blocks {
+	if (!stats.ok) return failureBlocks(stats);
+	const pageLabel = (p: { host: string; path: string }) => (stats.host ? p.path : `${p.host}${p.path}`);
+	const pages = {
+		type: "table",
+		page_action_id: "pages",
+		columns: [
+			{ key: "page", label: "ページ" },
+			{ key: "pageviews", label: "閲覧数", format: "number" },
+			...(compact
+				? []
+				: [
+						{ key: "visits", label: "訪問数", format: "number" },
+						{ key: "open", label: "", format: "element" },
+					]),
+		],
+		rows: stats.pages.map((p) => ({
+			page: pageLabel(p),
+			pageviews: p.pageviews,
+			...(compact ? {} : { visits: p.visits, open: { type: "button", action_id: "page", label: "詳しく", value: { target: pageUrl(p), days: stats.days } } }),
+		})),
+		empty_text: "データがありません",
+	};
+	if (compact) {
 		return [
-			{ type: "banner", variant: "error", title: settings ? "設定が必要です" : "取得できませんでした", description: stats.message },
-			...(settings ? [{ type: "actions", elements: [{ type: "link", label: "設定を開く", target: { kind: "plugin-settings" } }] }] : []),
+			totalsBlock(stats),
+			dailyChart(stats.daily, 120),
+			pages,
+			{ type: "actions", elements: [{ type: "link", label: "Web Analytics を開く", target: { kind: "plugin-page", path: "/" } }] },
 		];
 	}
-	const blocks: Blocks = [
+	return [
+		totalsBlock(stats),
+		dailyChart(stats.daily, 260),
+		{ type: "header", text: "人気ページ" },
+		pages,
 		{
-			type: "stats",
-			items: [
-				{ label: "閲覧数", value: stats.pageviews, description: `直近${stats.days}日` },
-				{ label: "訪問数", value: stats.visits, description: `直近${stats.days}日` },
-			],
+			type: "columns",
+			columns: [[countTable("referrers", "参照元", "source", stats.referrers)], [countTable("countries", "国", "country", stats.countries)]],
 		},
 		{
-			type: "chart",
-			config: {
-				chart_type: "timeseries",
-				style: "bar",
-				height: compact ? 160 : 260,
-				series: [{ name: "閲覧数", data: stats.daily.map((d) => [Date.parse(`${d.date}T00:00:00Z`), d.pageviews]) }],
-			},
+			type: "columns",
+			columns: [[countTable("devices", "端末", "device", stats.devices)], [countTable("browsers", "ブラウザ", "browser", stats.browsers)]],
 		},
-		{
-			type: "table",
-			page_action_id: "referrers",
-			columns: [
-				{ key: "source", label: "参照元" },
-				{ key: "pageviews", label: "閲覧数", format: "number" },
-			],
-			rows: stats.referrers,
-			empty_text: "データがありません",
-		},
+		{ type: "header", text: "Core Web Vitals" },
+		stats.vitals ? vitalsBlock(stats.vitals) : { type: "context", text: "この期間の Core Web Vitals のデータがありません。" },
+		{ type: "context", text: `${stats.host ?? "全ホスト"}。${CONTEXT_NOTE}` },
 	];
-	if (!compact) {
-		blocks.push({
-			type: "table",
-			page_action_id: "countries",
-			columns: [
-				{ key: "country", label: "国" },
-				{ key: "pageviews", label: "閲覧数", format: "number" },
-			],
-			rows: stats.countries,
-			empty_text: "データがありません",
-		});
-	}
-	blocks.push({ type: "context", text: `${label(stats)}。Cloudflare Web Analytics の推定値（サンプリング、ボット除外、日付は UTC）。` });
-	return blocks;
 }
 
 function periodOptions() {
 	return PERIODS.map((d) => ({ label: `直近${d}日`, value: String(d) }));
 }
 
-function pageForm(target = "", days = DEFAULT_DAYS): Blocks {
-	return [
-		{ type: "header", text: "Web Analytics" },
-		{
-			type: "form",
-			block_id: "query",
-			fields: [
-				{ type: "text_input", action_id: "target", label: "URL またはパス", placeholder: "https://example.com/posts/hello または /posts/hello", initial_value: target },
-				{ type: "select", action_id: "days", label: "期間", options: periodOptions(), initial_value: String(days) },
-			],
-			submit: { label: "表示", action_id: "show" },
-		},
-	];
+function periodButtons(actionId: string, days: number): Record<string, unknown> {
+	return {
+		type: "actions",
+		elements: PERIODS.map((d) => ({ type: "button", action_id: actionId, label: `${d}日`, value: d, ...(d === days ? { style: "primary" } : {}) })),
+	};
+}
+
+function pageForm(target = "", days = DEFAULT_DAYS): Record<string, unknown> {
+	return {
+		type: "form",
+		block_id: "query",
+		fields: [
+			{ type: "text_input", action_id: "target", label: "ページごとに見る（URL またはパス）", placeholder: "https://example.com/posts/hello または /posts/hello", initial_value: target },
+			{ type: "select", action_id: "days", label: "期間", options: periodOptions(), initial_value: String(days) },
+		],
+		submit: { label: "表示", action_id: "show" },
+	};
 }
 
 function clampDays(value: unknown): number {
@@ -392,16 +608,40 @@ function clampDays(value: unknown): number {
 	return Number.isFinite(days) ? Math.min(Math.max(Math.trunc(days), 1), MAX_DAYS) : DEFAULT_DAYS;
 }
 
+async function sitePage(ctx: RouteContext, options: WebAnalyticsOptions, deps: Deps, days: number): Promise<{ blocks: Blocks }> {
+	const stats = await siteStats(ctx, options, deps, days, 10);
+	const header = { type: "header", text: "Web Analytics" };
+	if (!stats.ok && stats.error === "NOT_CONFIGURED") return { blocks: [header, ...failureBlocks(stats)] };
+	return { blocks: [header, periodButtons("site_period", days), ...siteBlocks(stats), { type: "divider" }, pageForm("", days)] };
+}
+
+async function onePage(ctx: RouteContext, options: WebAnalyticsOptions, deps: Deps, target: string, days: number): Promise<{ blocks: Blocks }> {
+	const stats = await pageStats(ctx, options, deps, { url: target, days, top: 10 });
+	return {
+		blocks: [
+			{ type: "header", text: "Web Analytics" },
+			{ type: "actions", elements: [{ type: "button", action_id: "site_period", label: "サイト全体に戻る", value: days }] },
+			pageForm(target, days),
+			{ type: "divider" },
+			...statsBlocks(stats),
+		],
+	};
+}
+
 async function adminPage(ctx: RouteContext, options: WebAnalyticsOptions, deps: Deps): Promise<{ blocks: Blocks }> {
-	const input = ctx.input;
-	if (isRecord(input) && input.type === "form_submit" && input.action_id === "show" && isRecord(input.values)) {
-		const target = typeof input.values.target === "string" ? input.values.target : "";
-		const days = clampDays(input.values.days);
-		const stats = await pageStats(ctx, options, deps, { url: target, days, top: 10 });
-		return { blocks: [...pageForm(target, days), { type: "divider" }, ...statsBlocks(stats)] };
+	const input = isRecord(ctx.input) ? ctx.input : {};
+	if (input.type === "page_load" && input.page === `widget:${WIDGET_ID}`) {
+		return { blocks: siteBlocks(await siteStats(ctx, options, deps, WIDGET_DAYS, 5), true) };
 	}
-	const config = await loadConfig(ctx, options, deps);
-	return { blocks: [...pageForm(), ...("ok" in config ? statsBlocks(config) : [])] };
+	if (input.type === "form_submit" && input.action_id === "show" && isRecord(input.values)) {
+		const target = typeof input.values.target === "string" ? input.values.target : "";
+		return onePage(ctx, options, deps, target, clampDays(input.values.days));
+	}
+	if (input.type === "block_action" && input.action_id === "page" && isRecord(input.value) && typeof input.value.target === "string") {
+		return onePage(ctx, options, deps, input.value.target, clampDays(input.value.days));
+	}
+	const days = input.type === "block_action" && input.action_id === "site_period" ? clampDays(input.value) : DEFAULT_DAYS;
+	return sitePage(ctx, options, deps, days);
 }
 
 async function editorPanel(ctx: RouteContext, options: WebAnalyticsOptions, deps: Deps): Promise<{ blocks: Blocks }> {
@@ -412,15 +652,7 @@ async function editorPanel(ctx: RouteContext, options: WebAnalyticsOptions, deps
 	const url = await ctx.content?.getPublicUrl?.(entry.collection, entry.id);
 	if (!url) return { blocks: [{ type: "context", text: "公開すると閲覧数を表示します。" }] };
 	const stats = await pageStats(ctx, options, deps, { url, days, top: DEFAULT_TOP });
-	return {
-		blocks: [
-			{
-				type: "actions",
-				elements: PERIODS.map((d) => ({ type: "button", action_id: "period", label: `${d}日`, value: d, ...(d === days ? { style: "primary" } : {}) })),
-			},
-			...statsBlocks(stats, true),
-		],
-	};
+	return { blocks: [periodButtons("period", days), ...statsBlocks(stats, true)] };
 }
 
 // ---------------------------------------------------------------------------
@@ -468,10 +700,11 @@ export function createPlugin(options: WebAnalyticsOptions = {}, deps: Deps = {})
 			settingsSchema: {
 				accountId: { type: "string", label: "Account ID", description: "Cloudflare のアカウント ID（ダッシュボードのアカウントホームに表示）" },
 				siteTag: { type: "string", label: "Site tag", description: "Web Analytics でサイトを開いたときのアドレスにある siteTag~in= の後ろの値（JS スニペットの token とは別の値）" },
-				hostname: { type: "string", label: "ホスト名（任意）", description: "パスだけを渡したときに数えるホスト（例: example.com）。空なら site tag の全ホスト" },
+				hostname: { type: "string", label: "ホスト名（任意）", description: "数えるホスト（例: example.com）。サイト全体の集計と、パスだけを渡したときに使う。空なら site tag の全ホスト" },
 				apiToken: { type: "secret", label: "API トークン", description: "Account Analytics: Read の権限。EMDASH_ENCRYPTION_KEY が必要。Workers シークレットで渡す場合は空のまま" },
 			},
 			pages: [{ path: "/", label: "Web Analytics", icon: "chart-line" }],
+			widgets: [{ id: WIDGET_ID, title: "Web Analytics（直近7日）", size: "half" }],
 			editorPanels: [
 				{ id: "analytics", title: "閲覧数", route: "editor-panel", ...(options.collections ? { collections: options.collections } : {}) },
 			],

@@ -1,4 +1,4 @@
-// Checks Page_Stats, the admin page and the editor panel against a mocked plugin context. Run after `pnpm build`.
+// Checks Page_Stats, the admin page, the dashboard widget and the editor panel against a mocked plugin context. Run after `pnpm build`.
 import assert from "node:assert/strict";
 import { test } from "node:test";
 
@@ -40,6 +40,33 @@ function makeCtx(input, { settings = {}, response = sample, status = 200, public
 }
 
 const configured = { accountId: "acc", siteTag: "tag", apiToken: "tok" };
+
+const site = {
+  data: {
+    viewer: {
+      accounts: [
+        {
+          ...sample.data.viewer.accounts[0],
+          total: [{ count: 250, sum: { visits: 240 } }],
+          pages: [
+            { count: 50, sum: { visits: 50 }, dimensions: { requestHost: "example.com", requestPath: "/" } },
+            { count: 10, sum: { visits: 10 }, dimensions: { requestHost: "blog.example.com", requestPath: "/posts/a" } },
+          ],
+          devices: [{ count: 160, dimensions: { deviceType: "desktop" } }],
+          browsers: [{ count: 110, dimensions: { userAgentBrowser: "Chrome" } }],
+          vitals: [
+            {
+              count: 60,
+              quantiles: { largestContentfulPaintP75: 3244000, interactionToNextPaintP75: 64000, cumulativeLayoutShiftP75: 0.05 },
+              sum: { lcpGood: 30, lcpNeedsImprovement: 20, lcpPoor: 10, inpGood: 10, inpNeedsImprovement: 0, inpPoor: 0, clsGood: 30, clsNeedsImprovement: 0, clsPoor: 0 },
+            },
+          ],
+        },
+      ],
+    },
+  },
+  errors: null,
+};
 
 test("parseTarget splits URLs and paths", () => {
   assert.deepEqual(parseTarget("https://Example.com/posts/a?x=1#y"), { host: "example.com", path: "/posts/a" });
@@ -141,14 +168,49 @@ test("Cloudflare errors are passed on with a hint for permission problems", asyn
   assert.match(out.message, /Account Analytics/);
 });
 
-test("admin page shows a form, then stats for the submitted URL", async () => {
+test("admin page opens on the site overview for 30 days", async () => {
   const plugin = createPlugin({}, { env: {} });
-  const load = await plugin.routes.admin.handler(makeCtx({ type: "page_load", page: "/" }, { settings: configured }).ctx);
-  assert.ok(load.blocks.some((b) => b.type === "form"));
-  assert.ok(!load.blocks.some((b) => b.type === "stats"));
+  const { ctx, calls } = makeCtx({ type: "page_load", page: "/" }, { settings: configured, response: site });
+  const out = await plugin.routes.admin.handler(ctx);
+  assert.equal(calls.length, 1);
+  assert.match(calls[0].body.query, /rumWebVitalsEventsAdaptiveGroups/);
+  const filter = calls[0].body.variables.filter.AND;
+  assert.ok(!filter.some((f) => "requestPath_in" in f || "requestHost" in f));
+  assert.deepEqual(calls[0].body.variables.vitalsFilter, calls[0].body.variables.filter);
+  const from = Date.parse(filter[1].datetime_geq);
+  assert.ok(Math.abs(Date.now() - from - 30 * 86_400_000) < 60_000);
 
-  const unconfigured = await plugin.routes.admin.handler(makeCtx({ type: "page_load", page: "/" }).ctx);
-  assert.ok(unconfigured.blocks.some((b) => b.type === "banner"));
+  const stats = out.blocks.filter((b) => b.type === "stats");
+  assert.deepEqual(stats[0].items.map((i) => i.value), [250, 240]);
+  assert.deepEqual(stats[1].items.map((i) => i.value), ["3.24 秒", "64 ms", "0.05"]);
+  assert.equal(stats[1].items[0].description, "良好 50%");
+  const pages = out.blocks.find((b) => b.page_action_id === "pages");
+  assert.deepEqual(pages.rows.map((r) => r.page), ["example.com/", "blog.example.com/posts/a"]);
+  assert.deepEqual(pages.rows[1].open.value, { target: "https://blog.example.com/posts/a", days: 30 });
+  const tables = out.blocks.filter((b) => b.type === "columns").flatMap((b) => b.columns.flat()).map((t) => t.page_action_id);
+  assert.deepEqual(tables, ["referrers", "countries", "devices", "browsers"]);
+  assert.ok(out.blocks.some((b) => b.type === "form"));
+});
+
+test("site overview counts only the configured hostname and follows the period buttons", async () => {
+  const plugin = createPlugin({ hostname: "Example.com" }, { env: {} });
+  const { ctx, calls } = makeCtx({ type: "block_action", action_id: "site_period", value: 7 }, { settings: configured, response: site });
+  const out = await plugin.routes.admin.handler(ctx);
+  assert.ok(calls[0].body.variables.filter.AND.some((f) => f.requestHost === "example.com"));
+  const from = Date.parse(calls[0].body.variables.filter.AND[1].datetime_geq);
+  assert.ok(Math.abs(Date.now() - from - 7 * 86_400_000) < 60_000);
+  assert.equal(out.blocks.find((b) => b.page_action_id === "pages").rows[0].page, "/");
+  assert.equal(out.blocks.find((b) => b.type === "actions").elements.find((e) => e.style === "primary").value, 7);
+});
+
+test("a top page or a typed URL drills down to that page", async () => {
+  const plugin = createPlugin({}, { env: {} });
+  const drill = makeCtx({ type: "block_action", action_id: "page", value: { target: "https://blog.example.com/posts/a", days: 7 } }, { settings: configured });
+  const out = await plugin.routes.admin.handler(drill.ctx);
+  const filter = drill.calls[0].body.variables.filter.AND;
+  assert.ok(filter.some((f) => f.requestHost === "blog.example.com"));
+  assert.ok(filter.some((f) => f.requestPath_in?.includes("/posts/a")));
+  assert.equal(out.blocks.find((b) => b.type === "actions").elements[0].action_id, "site_period");
 
   const { ctx, calls } = makeCtx({ type: "form_submit", action_id: "show", values: { target: "/posts/hello", days: "90" } }, { settings: configured });
   const shown = await plugin.routes.admin.handler(ctx);
@@ -156,6 +218,29 @@ test("admin page shows a form, then stats for the submitted URL", async () => {
   assert.equal(shown.blocks.filter((b) => b.type === "table").length, 2);
   const from = Date.parse(calls[0].body.variables.filter.AND[1].datetime_geq);
   assert.ok(Math.abs(Date.now() - from - 90 * 86_400_000) < 60_000);
+});
+
+test("admin page and widget ask for settings when unconfigured", async () => {
+  const plugin = createPlugin({}, { env: {} });
+  const { ctx, calls } = makeCtx({ type: "page_load", page: "/" });
+  const out = await plugin.routes.admin.handler(ctx);
+  assert.equal(calls.length, 0);
+  assert.equal(out.blocks.find((b) => b.type === "banner").title, "設定が必要です");
+  const widget = await plugin.routes.admin.handler(makeCtx({ type: "page_load", page: "widget:overview" }).ctx);
+  assert.equal(widget.blocks[0].type, "banner");
+});
+
+test("dashboard widget shows the last 7 days and the top pages", async () => {
+  const plugin = createPlugin({}, { env: {} });
+  assert.deepEqual(plugin.admin.widgets.map((w) => w.id), ["overview"]);
+  const { ctx, calls } = makeCtx({ type: "page_load", page: "widget:overview" }, { settings: configured, response: site });
+  const out = await plugin.routes.admin.handler(ctx);
+  assert.equal(calls[0].body.variables.top, 5);
+  const from = Date.parse(calls[0].body.variables.filter.AND[1].datetime_geq);
+  assert.ok(Math.abs(Date.now() - from - 7 * 86_400_000) < 60_000);
+  assert.deepEqual(out.blocks.map((b) => b.type), ["stats", "chart", "table", "actions"]);
+  assert.deepEqual(out.blocks[2].columns.map((c) => c.key), ["page", "pageviews"]);
+  assert.deepEqual(out.blocks[3].elements[0].target, { kind: "plugin-page", path: "/" });
 });
 
 test("editor panel shows the entry's stats, and waits for a saved, published entry", async () => {
