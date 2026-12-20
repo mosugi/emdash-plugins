@@ -83,7 +83,7 @@ ones as options. A value on the settings page wins over the option.
 | Site tag | `siteTag` | The Web Analytics site. Open the site under Analytics & Logs → Web Analytics; the address bar shows `siteTag~in=<site tag>`. It is not the `token` in the JS snippet. |
 | Hostname (optional) | `hostname` | The host to count, e.g. `example.com`. The site overview and the widget count only this host, and a path given without a host counts on it. Leave it empty to count every host of the site tag (top pages then show their host). A full URL always counts its own host. |
 | API token | `apiTokenEnv` (name of a Workers secret) | A Cloudflare API token that can read analytics, see below. |
-| Paths to leave out (optional) | `excludePaths` | Path prefixes the site overview, the widget and `Site_Stats` don't count, separated by commas or new lines. `*` matches any characters. Default `*/_emdash`, i.e. EmDash's admin and API. Enter `-` (or pass `[]`) to count every path. One page's own numbers always count it. |
+| Paths to leave out (optional) | `excludePaths` | Path prefixes the site overview, the widget and `Site_Stats` don't count, separated by commas or new lines. `*` matches any characters. Default `*/_emdash`, i.e. EmDash's admin and API. Enter `-` (or pass `[]`) to count every path. A pattern of only `*` is ignored, since it would leave nothing to count. One page's own numbers always count it. |
 
 ```js
 cloudflareWebAnalyticsPlugin({

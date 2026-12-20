@@ -52,7 +52,7 @@ export interface WebAnalyticsOptions {
 	siteTag?: string;
 	/** Host to count (e.g. "example.com"): the site overview counts only it, and a path given without a host counts on it. Without it, every host of the site tag is counted. */
 	hostname?: string;
-	/** Paths the site overview leaves out: each is a path prefix, and `*` matches any characters. Default: EmDash's admin, i.e. any path containing "/_emdash". Give [] to count every path. The settings page value wins when set; "-" there counts every path. A page asked for by URL or path is always counted. */
+	/** Paths the site overview leaves out: each is a path prefix, and `*` matches any characters. Default: EmDash's admin, i.e. any path containing "/_emdash". Give [] to count every path. The settings page value wins when set; "-" there counts every path. A page asked for by URL or path is always counted. A pattern of only `*` is ignored, since it would leave nothing to count. */
 	excludePaths?: string[];
 	/** Workers secret (env var) holding the API token, used when the settings page has none. Default CLOUDFLARE_WEB_ANALYTICS_API_TOKEN. */
 	apiTokenEnv?: string;
@@ -197,7 +197,7 @@ export function likePattern(pattern: string): string {
 	return `${pattern.replace(/\*/g, "%").replace(/%+$/, "")}%`;
 }
 
-/** Path patterns from a setting: one per line or comma separated; "-" means none. */
+/** Path patterns from a setting: one per line or comma separated; "-" means none. A lone `*` is dropped: it would exclude every path and show only zeros. */
 export function parseExcludePaths(value: string | null): string[] | null {
 	if (value === null) return null;
 	if (value.trim() === "-") return [];
@@ -865,7 +865,7 @@ export function createPlugin(options: WebAnalyticsOptions = {}, deps: Deps = {})
 				excludePaths: {
 					type: "string",
 					label: "サイト全体の集計から外すパス（任意）",
-					description: "前方一致で、* は任意の文字列。カンマか改行で区切る。空なら */_emdash（EmDash の管理画面）。「-」なら何も外さない。URL やパスを指定したページ別の表示は対象外",
+					description: "前方一致で、* は任意の文字列。カンマか改行で区切る。空なら */_emdash（EmDash の管理画面）。「-」なら何も外さない。* だけの指定は全件を外して 0 になるため無視する。URL やパスを指定したページ別の表示は対象外",
 				},
 				apiToken: { type: "secret", label: "API トークン", description: "Account Analytics: Read の権限。EMDASH_ENCRYPTION_KEY が必要。Workers シークレットで渡す場合は空のまま" },
 			},
