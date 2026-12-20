@@ -1,0 +1,61 @@
+{
+  "name": "@mosugi/emdash-plugin-clarity",
+  "version": "0.1.0",
+  "description": "EmDash plugin that shows Microsoft Clarity's main numbers (sessions, users, scroll depth, engagement time, rage and dead clicks) for the site and for one page, from the Data Export API, as an admin page, a dashboard widget, an entry editor panel and MCP tools. Nothing is stored.",
+  "type": "module",
+  "author": "mosugi",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/mosugi/emdash-plugins.git",
+    "directory": "packages/clarity"
+  },
+  "bugs": {
+    "url": "https://github.com/mosugi/emdash-plugins/issues"
+  },
+  "homepage": "https://github.com/mosugi/emdash-plugins/tree/main/packages/clarity#readme",
+  "keywords": [
+    "emdash",
+    "emdash-plugin",
+    "astro",
+    "clarity",
+    "microsoft-clarity",
+    "analytics",
+    "mcp"
+  ],
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "files": [
+    "dist"
+  ],
+  "scripts": {
+    "build": "tsdown",
+    "prepack": "tsdown",
+    "typecheck": "tsc -p tsconfig.json",
+    "test": "node --test test/*.test.mjs"
+  },
+  "publishConfig": {
+    "access": "public",
+    "provenance": true,
+    "exports": {
+      ".": {
+        "types": "./dist/index.d.ts",
+        "default": "./dist/index.js"
+      }
+    }
+  },
+  "peerDependencies": {
+    "astro": ">=6.0.0",
+    "emdash": "^1.5.0"
+  },
+  "devDependencies": {
+    "astro": "^7.3.2",
+    "emdash": "^1.5.0",
+    "tsdown": "^0.23.7",
+    "typescript": "^5.9.3"
+  },
+  "engines": {
+    "node": ">=22.16"
+  }
+}
