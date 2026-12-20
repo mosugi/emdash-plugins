@@ -29,7 +29,7 @@ const byUrl = [
       { totalSessionCount: "40", totalBotSessionCount: "10", distinctUserCount: "25", pagesPerSessionPercentage: 1, Url: "https://example.com/posts/hello" },
       { totalSessionCount: "10", totalBotSessionCount: "0", distinctUserCount: "8", pagesPerSessionPercentage: 2, Url: "https://example.com/posts/hello/?utm_source=x" },
       { totalSessionCount: "60", totalBotSessionCount: "5", distinctUserCount: "50", pagesPerSessionPercentage: 1.2, Url: "https://example.com/" },
-      { totalSessionCount: "5", totalBotSessionCount: "0", distinctUserCount: "5", pagesPerSessionPercentage: 1, Url: "https://dojo.example.com/" },
+      { totalSessionCount: "5", totalBotSessionCount: "0", distinctUserCount: "5", pagesPerSessionPercentage: 1, Url: "https://shop.example.com/" },
     ],
   },
   {
@@ -72,7 +72,7 @@ test("helpers", () => {
   assert.equal(parseTarget("posts/a"), null);
   assert.ok(sameUrl("https://example.com/posts/a/?utm=1", { host: "example.com", path: "/posts/a" }));
   assert.ok(sameUrl("https://example.com/posts/a", { host: null, path: "/posts/a/" }));
-  assert.ok(!sameUrl("https://dojo.example.com/posts/a", { host: "example.com", path: "/posts/a" }));
+  assert.ok(!sameUrl("https://shop.example.com/posts/a", { host: "example.com", path: "/posts/a" }));
   assert.ok(!sameUrl("https://example.com/posts/ab", { host: "example.com", path: "/posts/a" }));
   assert.equal(dashboardUrl(null), undefined);
   assert.equal(dashboardUrl("abc123"), "https://clarity.microsoft.com/projects/view/abc123/dashboard");
