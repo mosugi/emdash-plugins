@@ -2,7 +2,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 
-const { createPlugin, dashboardUrl, parseTarget, pathVariants } = await import(new URL("../dist/index.js", import.meta.url).href);
+const { createPlugin, dashboardUrl, parseTarget, pathVariants, buildFilter, likePattern, parseExcludePaths, samplingNote } = await import(new URL("../dist/index.js", import.meta.url).href);
 
 const today = new Date().toISOString().slice(0, 10);
 const sample = {
@@ -47,7 +47,7 @@ const site = {
       accounts: [
         {
           ...sample.data.viewer.accounts[0],
-          total: [{ count: 250, sum: { visits: 240 } }],
+          total: [{ count: 250, sum: { visits: 240 }, avg: { sampleInterval: 10 } }],
           pages: [
             { count: 50, sum: { visits: 50 }, dimensions: { requestHost: "example.com", requestPath: "/" } },
             { count: 10, sum: { visits: 10 }, dimensions: { requestHost: "blog.example.com", requestPath: "/posts/a" } },
@@ -201,7 +201,12 @@ test("admin page opens on the site overview for 30 days", async () => {
   assert.match(calls[0].body.query, /rumWebVitalsEventsAdaptiveGroups/);
   const filter = calls[0].body.variables.filter.AND;
   assert.ok(!filter.some((f) => "requestPath_in" in f || "requestHost" in f));
-  assert.deepEqual(calls[0].body.variables.vitalsFilter, calls[0].body.variables.filter);
+  // EmDash's admin is left out by default; Core Web Vitals keep bots, as the dashboard does.
+  assert.ok(filter.some((f) => f.requestPath_notlike === "%/_emdash%"));
+  assert.ok(filter.some((f) => f.bot === 0));
+  const vitalsFilter = calls[0].body.variables.vitalsFilter.AND;
+  assert.ok(!vitalsFilter.some((f) => "bot" in f));
+  assert.ok(vitalsFilter.some((f) => f.requestPath_notlike === "%/_emdash%"));
   const from = Date.parse(filter[1].datetime_geq);
   assert.ok(Math.abs(Date.now() - from - 30 * 86_400_000) < 60_000);
 
@@ -263,9 +268,10 @@ test("dashboard widget shows the last 7 days and the top pages", async () => {
   assert.equal(calls[0].body.variables.top, 5);
   const from = Date.parse(calls[0].body.variables.filter.AND[1].datetime_geq);
   assert.ok(Math.abs(Date.now() - from - 7 * 86_400_000) < 60_000);
-  assert.deepEqual(out.blocks.map((b) => b.type), ["stats", "chart", "table", "actions"]);
+  // The sample data is sampled 1 in 10, so a note follows the table.
+  assert.deepEqual(out.blocks.map((b) => b.type), ["stats", "chart", "table", "context", "actions"]);
   assert.deepEqual(out.blocks[2].columns.map((c) => c.key), ["page", "pageviews"]);
-  assert.deepEqual(out.blocks[3].elements[0].target, { kind: "plugin-page", path: "/" });
+  assert.deepEqual(out.blocks[4].elements[0].target, { kind: "plugin-page", path: "/" });
 });
 
 test("editor panel shows the entry's stats, and waits for a saved, published entry", async () => {
@@ -308,6 +314,10 @@ test("stats link to the same numbers on the Cloudflare dashboard", async () => {
     "https://dash.cloudflare.com/acc/web-analytics/overview?host=example.com&path=%2Fposts%2Fhello&time=7d",
   );
   assert.equal(
+    dashboardUrl({ accountId: "acc", siteTag: "tag", host: "example.com", path: null, days: 30, from, to }),
+    "https://dash.cloudflare.com/acc/web-analytics/overview?siteTag~in=tag&host=example.com&time=30d",
+  );
+  assert.equal(
     dashboardUrl({ accountId: "acc", host: null, path: null, days: 10, from, to }),
     "https://dash.cloudflare.com/acc/web-analytics/overview?time=2026-12-09T10:00:00Z/2026-12-19T10:00:00Z",
   );
@@ -316,17 +326,72 @@ test("stats link to the same numbers on the Cloudflare dashboard", async () => {
   const plugin = createPlugin({}, { env: {} });
   const mcp = makeCtx({ url: "https://example.com/posts/hello/", days: 7, top: 5 }, { settings: configured });
   const out = await plugin.routes["page-stats"].handler(mcp.ctx);
-  assert.equal(out.dashboardUrl, "https://dash.cloudflare.com/acc/web-analytics/overview?host=example.com&path=%2Fposts%2Fhello&time=7d");
+  assert.equal(out.dashboardUrl, "https://dash.cloudflare.com/acc/web-analytics/overview?siteTag~in=tag&host=example.com&path=%2Fposts%2Fhello&time=7d");
 
   const page = makeCtx({ type: "form_submit", action_id: "show", values: { target: "/posts/hello", days: "90" } }, { settings: configured });
   const shown = await plugin.routes.admin.handler(page.ctx);
   const link = shown.blocks.flatMap((b) => (b.type === "actions" ? b.elements : [])).find((e) => e.type === "link");
   assert.equal(link.label, "Cloudflare で開く（直近30日）");
-  assert.deepEqual(link.target, { kind: "external", url: "https://dash.cloudflare.com/acc/web-analytics/overview?path=%2Fposts%2Fhello&time=30d" });
+  assert.deepEqual(link.target, { kind: "external", url: "https://dash.cloudflare.com/acc/web-analytics/overview?siteTag~in=tag&path=%2Fposts%2Fhello&time=30d" });
 
   const whole = makeCtx({ type: "page_load", page: "/" }, { settings: configured, response: site });
   const overview = await plugin.routes.admin.handler(whole.ctx);
   const siteLink = overview.blocks.flatMap((b) => (b.type === "actions" ? b.elements : [])).find((e) => e.type === "link");
   assert.equal(siteLink.label, "Cloudflare で開く");
-  assert.equal(siteLink.target.url, "https://dash.cloudflare.com/acc/web-analytics/overview?time=30d");
+  assert.equal(siteLink.target.url, "https://dash.cloudflare.com/acc/web-analytics/overview?siteTag~in=tag&time=30d");
+  const linkIndex = overview.blocks.findIndex((b) => b.type === "actions" && b.elements.includes(siteLink));
+  assert.match(overview.blocks[linkIndex + 1].text, /\*\/_emdash/);
+});
+
+test("excluded paths: default, settings, options, and never for one page", async () => {
+  assert.equal(likePattern("*/_emdash"), "%/_emdash%");
+  assert.equal(likePattern("/drafts"), "/drafts%");
+  assert.equal(likePattern("/a*"), "/a%");
+  assert.deepEqual(parseExcludePaths(" /a, /b\n*/c "), ["/a", "/b", "*/c"]);
+  assert.deepEqual(parseExcludePaths("-"), []);
+  assert.equal(parseExcludePaths(null), null);
+  const from = new Date(), to = new Date();
+  const f = buildFilter({ siteTag: "t", host: null, path: null, from, to, bots: true, exclude: ["/a"] }).AND;
+  assert.ok(!f.some((x) => "bot" in x));
+  assert.deepEqual(f.at(-1), { requestPath_notlike: "/a%" });
+
+  const notlike = (calls) => calls[0].body.variables.filter.AND.filter((x) => "requestPath_notlike" in x).map((x) => x.requestPath_notlike);
+  const plugin = createPlugin({}, { env: {} });
+  const a = makeCtx({}, { settings: { ...configured, excludePaths: "/x, */y" }, response: site });
+  const out = await plugin.routes["site-stats"].handler(a.ctx);
+  assert.deepEqual(notlike(a.calls), ["/x%", "%/y%"]);
+  assert.deepEqual(out.excludedPaths, ["/x", "*/y"]);
+  const none = makeCtx({}, { settings: { ...configured, excludePaths: "-" }, response: site });
+  await plugin.routes["site-stats"].handler(none.ctx);
+  assert.deepEqual(notlike(none.calls), []);
+  const opt = createPlugin({ excludePaths: [] }, { env: {} });
+  const o = makeCtx({ type: "page_load", page: "/" }, { settings: configured, response: site });
+  const page = await opt.routes.admin.handler(o.ctx);
+  assert.deepEqual(notlike(o.calls), []);
+  assert.ok(!page.blocks.some((b) => b.type === "context" && /除いて数えています/.test(b.text)));
+
+  const one = makeCtx({ url: "/_emdash/admin" }, { settings: configured });
+  await plugin.routes["page-stats"].handler(one.ctx);
+  assert.deepEqual(notlike(one.calls), []);
+});
+
+test("sampling is explained next to the top pages, and the page form follows the period", async () => {
+  assert.equal(samplingNote(1), "");
+  assert.match(samplingNote(10), /約10件に1件/);
+  const plugin = createPlugin({}, { env: {} });
+  const { ctx } = makeCtx({ type: "block_action", action_id: "site_period", value: 7 }, { settings: configured, response: site });
+  const out = await plugin.routes.admin.handler(ctx);
+  const banner = out.blocks.findIndex((b) => b.type === "banner");
+  assert.match(out.blocks[banner].description, /約10件に1件/);
+  assert.equal(out.blocks[banner + 1].page_action_id, "pages");
+  const form = out.blocks.find((b) => b.type === "form");
+  assert.equal(form.block_id, "query:7:");
+  assert.equal(form.fields.find((f) => f.action_id === "days").initial_value, "7");
+
+  const drill = makeCtx({ type: "block_action", action_id: "page", value: { target: "https://example.com/posts/a", days: 7 } }, { settings: configured });
+  const detail = await plugin.routes.admin.handler(drill.ctx);
+  assert.equal(detail.blocks.find((b) => b.type === "form").block_id, "query:7:https://example.com/posts/a");
+
+  const widget = await plugin.routes.admin.handler(makeCtx({ type: "page_load", page: "widget:overview" }, { settings: configured, response: site }).ctx);
+  assert.ok(widget.blocks.some((b) => b.type === "context" && /約10件に1件/.test(b.text)));
 });
