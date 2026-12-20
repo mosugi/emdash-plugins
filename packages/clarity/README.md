@@ -22,9 +22,13 @@ when you ask for them. Nothing is written to the site's database.
   `clarity__Page_Stats` (one URL, path or entry), as JSON.
 
 Heatmaps and session recordings stay in Clarity; the API doesn't export them.
-When a project ID is set, every view ends with a "Clarity で開く" link to the
-project's dashboard (it needs a Clarity login), and the MCP tools return it as
-`dashboardUrl`.
+When a project ID is set, every view ends with a "Clarity で開く" link (it
+needs a Clarity login). For the site it opens the project's dashboard; for one
+page it opens the dashboard filtered to sessions that visited that page, with
+links to the page's recordings and heatmaps beside it. The MCP tools return
+them as `dashboardUrl`, `recordingsUrl` and `heatmapsUrl`. The filter is the
+one Clarity's own screens put in the address (`URL=2;4;<page URL>`, "Visited
+URL is exactly"); Clarity doesn't document it, so it may change.
 
 ## What the Data Export API allows
 
@@ -156,8 +160,9 @@ The answer has the same numbers for the page, the counted `host` and `path`, and
 `urls`: Clarity's URLs that matched. Clarity records URLs with their query
 strings, so rows for the same path with different queries or a trailing slash
 are merged (counts add up; averages and shares are weighed by sessions). `urls`
-is empty when Clarity has no record of the page in the period. It uses at most 1
-request.
+is empty when Clarity has no record of the page in the period. `dashboardUrl`,
+`recordingsUrl` and `heatmapsUrl` open Clarity filtered to the page. It uses at
+most 1 request.
 
 Failures come back as `{ ok: false, error, message }`, e.g. `NOT_CONFIGURED`,
 `RATE_LIMITED`, `NO_PUBLIC_URL` or `CLARITY_ERROR`.

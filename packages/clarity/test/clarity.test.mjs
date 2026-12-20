@@ -75,7 +75,12 @@ test("helpers", () => {
   assert.ok(!sameUrl("https://shop.example.com/posts/a", { host: "example.com", path: "/posts/a" }));
   assert.ok(!sameUrl("https://example.com/posts/ab", { host: "example.com", path: "/posts/a" }));
   assert.equal(dashboardUrl(null), undefined);
-  assert.equal(dashboardUrl("abc123"), "https://clarity.microsoft.com/projects/view/abc123/dashboard");
+  assert.equal(dashboardUrl("abc123"), "https://clarity.microsoft.com/projects/view/abc123/dashboard?date=Last%203%20days");
+  assert.equal(
+    dashboardUrl("abc123", "https://example.com/posts/a b"),
+    "https://clarity.microsoft.com/projects/view/abc123/dashboard?date=Last%203%20days&URL=2%3B4%3Bhttps%3A%2F%2Fexample.com%2Fposts%2Fa%20b",
+  );
+  assert.match(dashboardUrl("abc123", "https://example.com/x", "heatmaps"), /\/abc123\/heatmaps\?/);
 });
 
 test("parseInsights accepts the docs' spellings too", () => {
@@ -124,7 +129,7 @@ test("Site_Stats asks twice, shapes the answer and filters pages by host", async
   assert.equal(out.frictions.quickbacks.sessionsPercentage, null);
   assert.deepEqual(out.breakdowns.Device, [{ name: "PC", count: 70 }, { name: "Mobile", count: 30 }]);
   assert.deepEqual(out.pages.map((p) => p.url), ["https://example.com/", "https://example.com/posts/hello", "https://example.com/posts/hello/?utm_source=x"]);
-  assert.equal(out.dashboardUrl, "https://clarity.microsoft.com/projects/view/proj/dashboard");
+  assert.equal(out.dashboardUrl, "https://clarity.microsoft.com/projects/view/proj/dashboard?date=Last%203%20days");
   assert.equal(out.cached, false);
 });
 
@@ -309,6 +314,37 @@ test("labels say what the numbers cover", async () => {
   const ui = { entry: { collection: "posts", id: "1" } };
   const panel = await plugin.routes["editor-panel"].handler(makeCtx({ type: "page_load" }, { ui }).ctx);
   assert.match(JSON.stringify(panel.blocks), /2 通りの URL/);
+});
+
+test("page links open Clarity filtered to the page", async () => {
+  const plugin = createPlugin({ projectId: "proj", hostname: "example.com" }, { env: {} });
+  const enc = (u) => encodeURIComponent(`2;4;${u}`);
+  // One recorded URL: that exact URL.
+  const one = await plugin.routes["page-stats"].handler(makeCtx({ url: "/", days: 3 }).ctx);
+  assert.deepEqual(one.urls, ["https://example.com/"]);
+  assert.equal(one.dashboardUrl, `https://clarity.microsoft.com/projects/view/proj/dashboard?date=Last%203%20days&URL=${enc("https://example.com/")}`);
+  assert.equal(one.recordingsUrl, `https://clarity.microsoft.com/projects/view/proj/impressions?date=Last%203%20days&URL=${enc("https://example.com/")}`);
+  assert.equal(one.heatmapsUrl, `https://clarity.microsoft.com/projects/view/proj/heatmaps?date=Last%203%20days&URL=${enc("https://example.com/")}`);
+  // Several variants: the recorded one without a query string.
+  const many = await plugin.routes["page-stats"].handler(makeCtx({ url: "/posts/hello/", days: 3 }).ctx);
+  assert.equal(many.urls.length, 2);
+  assert.match(many.dashboardUrl, new RegExp(`URL=${enc("https://example.com/posts/hello")}$`));
+  // None recorded: the page's own URL.
+  const none = await plugin.routes["page-stats"].handler(makeCtx({ url: "/posts/none", days: 3 }).ctx);
+  assert.match(none.heatmapsUrl, new RegExp(`URL=${enc("https://example.com/posts/none")}$`));
+  // A bare path with no hostname set and no record: no page to filter by, so the plain dashboard.
+  const bare = createPlugin({ projectId: "proj" }, { env: {} });
+  const unknown = await bare.routes["page-stats"].handler(makeCtx({ url: "/posts/none", days: 3 }).ctx);
+  assert.equal(unknown.dashboardUrl, "https://clarity.microsoft.com/projects/view/proj/dashboard?date=Last%203%20days");
+  assert.equal(unknown.recordingsUrl, undefined);
+  // The editor panel shows the three links.
+  const ui = { entry: { collection: "posts", id: "1" } };
+  const panel = await plugin.routes["editor-panel"].handler(makeCtx({ type: "page_load" }, { ui }).ctx);
+  const labels = panel.blocks.flatMap((b) => b.elements ?? []).filter((e) => e.type === "link").map((e) => e.label);
+  assert.deepEqual(labels, ["Clarity で開く", "録画", "ヒートマップ"]);
+  // Without a project ID there are no links.
+  const noId = await createPlugin({}, { env: {} }).routes["page-stats"].handler(makeCtx({ url: "https://example.com/", days: 3 }).ctx);
+  assert.equal(noId.dashboardUrl, undefined);
 });
 
 test("the MCP tools are declared", () => {

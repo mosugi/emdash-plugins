@@ -146,7 +146,10 @@ export interface PageStats extends Metrics {
 	urls: string[];
 	fetchedAt: string;
 	cached: boolean;
+	/** The Clarity dashboard, recordings and heatmaps filtered to this page (when a project ID is set and the page's URL is known). */
 	dashboardUrl?: string;
+	recordingsUrl?: string;
+	heatmapsUrl?: string;
 	note: string;
 }
 
@@ -369,8 +372,29 @@ export function pageRows(insights: Insights, host: string | null): PageRow[] {
 }
 
 /** The project's dashboard on clarity.microsoft.com (it can't be opened filtered to a URL from a link). */
-export function dashboardUrl(projectId: string | null): string | undefined {
-	return projectId ? `https://clarity.microsoft.com/projects/view/${encodeURIComponent(projectId)}/dashboard` : undefined;
+export type ClarityView = "dashboard" | "impressions" | "heatmaps";
+
+/**
+ * A Clarity screen of the project: the dashboard, recordings (impressions) or heatmaps, over the last 3 days.
+ * With pageUrl, filtered to sessions that visited exactly that URL ("URL=2;4;<url>": 2 = Visited URL, 4 = is exactly).
+ * Clarity doesn't document these parameters; they are the ones its own screens put in the address.
+ */
+export function dashboardUrl(projectId: string | null, pageUrl?: string | null, view: ClarityView = "dashboard"): string | undefined {
+	if (!projectId) return undefined;
+	const query = new URLSearchParams({ date: "Last 3 days" });
+	if (pageUrl) query.set("URL", `2;4;${pageUrl}`);
+	return `https://clarity.microsoft.com/projects/view/${encodeURIComponent(projectId)}/${view}?${query.toString().replace(/\+/g, "%20")}`;
+}
+
+/**
+ * The URL to filter Clarity's screens by ("is exactly" matches one URL): a recorded one without a query string, else
+ * the only recorded one, else the page's own URL. Other recorded variants (with a query) are left out of the filter.
+ */
+function filterUrl(urls: string[], target: { host: string | null; path: string }): string | null {
+	const plain = urls.find((url) => !url.includes("?"));
+	if (plain) return plain;
+	if (urls.length === 1) return urls[0] ?? null;
+	return target.host ? `https://${target.host}${target.path}` : null;
 }
 
 // ---------------------------------------------------------------------------
@@ -556,16 +580,26 @@ async function pageStats(
 	if (byUrl === null) return fail(NOT_FETCHED, "Not fetched yet.");
 	if ("ok" in byUrl) return byUrl;
 	const matches = [...byUrl.insights.rows].filter(([url]) => url && sameUrl(url, target));
+	const urls = matches.map(([url]) => url);
+	const page = filterUrl(urls, target);
+	const links = config.projectId
+		? {
+				dashboardUrl: dashboardUrl(config.projectId, page),
+				...(page
+					? { recordingsUrl: dashboardUrl(config.projectId, page, "impressions"), heatmapsUrl: dashboardUrl(config.projectId, page, "heatmaps") }
+					: {}),
+			}
+		: {};
 	return {
 		ok: true,
 		days: input.days,
 		host: target.host,
 		path: target.path,
-		urls: matches.map(([url]) => url),
+		urls,
 		fetchedAt: new Date(byUrl.insights.fetchedAt).toISOString(),
 		cached: byUrl.cached,
 		...(matches.length ? mergeRows(matches.map(([, m]) => m)) : emptyMetrics()),
-		...(config.projectId ? { dashboardUrl: dashboardUrl(config.projectId) } : {}),
+		...links,
 		note: matches.length > 1 ? NOTE + MERGED_NOTE : NOTE,
 	};
 }
@@ -586,9 +620,19 @@ function failureBlocks(failure: Failure): Blocks {
 	];
 }
 
-function dashboardLink(stats: { dashboardUrl?: string }): Blocks {
+function dashboardLink(stats: { dashboardUrl?: string; recordingsUrl?: string; heatmapsUrl?: string }): Blocks {
 	if (!stats.dashboardUrl) return [];
-	return [{ type: "actions", elements: [{ type: "link", label: "Clarity で開く", target: { kind: "external", url: stats.dashboardUrl } }] }];
+	const link = (label: string, url: string) => ({ type: "link", label, target: { kind: "external", url } });
+	return [
+		{
+			type: "actions",
+			elements: [
+				link("Clarity で開く", stats.dashboardUrl),
+				...(stats.recordingsUrl ? [link("録画", stats.recordingsUrl)] : []),
+				...(stats.heatmapsUrl ? [link("ヒートマップ", stats.heatmapsUrl)] : []),
+			],
+		},
+	];
 }
 
 function fetchButton(actionId: string, days: number, requests: number, label = `直近${days}日を取得`): Record<string, unknown> {
@@ -886,6 +930,8 @@ const pageStatsOutput = z.object({
 	...common,
 	path: z.string().optional(),
 	urls: z.array(z.string()).optional(),
+	recordingsUrl: z.string().optional(),
+	heatmapsUrl: z.string().optional(),
 });
 
 // ---------------------------------------------------------------------------
@@ -961,7 +1007,7 @@ export function createPlugin(options: ClarityOptions = {}, deps: Deps = {}) {
 				},
 				Page_Stats: {
 					description:
-						"Microsoft Clarity for one page of this site over the last 1-3 days: sessions (bots excluded), users, pages per session, average scroll depth (0-100), engagement time in seconds, and the share of sessions (0-100) and count of rage clicks, dead clicks, quick backs, excessive scrolling, script errors and error clicks. Give url (a full URL or a path such as /posts/hello) or collection and id of an entry (its public URL is used). Clarity's URLs for the page are matched ignoring query strings and a trailing slash, and added up; urls lists them (empty when Clarity has no record). When there is more than one, a session that saw several of them counts once per URL, so sessions and users are an upper bound. One request returns every page, so this costs at most 1 of Clarity's 10 daily requests per period, and answers are reused from memory for a while. Nothing is stored.",
+						"Microsoft Clarity for one page of this site over the last 1-3 days: sessions (bots excluded), users, pages per session, average scroll depth (0-100), engagement time in seconds, and the share of sessions (0-100) and count of rage clicks, dead clicks, quick backs, excessive scrolling, script errors and error clicks. Give url (a full URL or a path such as /posts/hello) or collection and id of an entry (its public URL is used). Clarity's URLs for the page are matched ignoring query strings and a trailing slash, and added up; urls lists them (empty when Clarity has no record). When there is more than one, a session that saw several of them counts once per URL, so sessions and users are an upper bound. One request returns every page, so this costs at most 1 of Clarity's 10 daily requests per period, and answers are reused from memory for a while. Nothing is stored. dashboardUrl, recordingsUrl and heatmapsUrl open Clarity's dashboard, recordings and heatmaps filtered to sessions that visited this page (they need a Clarity login).",
 					route: "page-stats",
 					input: pageStatsInput,
 					output: pageStatsOutput,
