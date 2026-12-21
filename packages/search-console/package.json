@@ -40,8 +40,9 @@
     "emdash": "^1.5.0"
   },
   "devDependencies": {
+    "@mosugi/emdash-analytics-shared": "workspace:*",
     "astro": "^7.3.2",
-    "emdash": "^1.5.0",
+    "emdash": "^1.8.0",
     "tsdown": "^0.23.7",
     "typescript": "^5.9.3"
   },

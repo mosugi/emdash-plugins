@@ -4,7 +4,8 @@
  * (searchAnalytics.query) and returns what it says. Only the short-lived access token
  * is kept in memory, per isolate.
  *
- * - Admin page "Search Console": the whole property over 7, 28 or 90 days (clicks,
+ * - Admin page "Search Console": the whole property over the last 7, 28 or 90 complete
+ *   days, compared with the previous period of the same length (clicks,
  *   impressions, CTR, average position, a daily chart, top queries, top pages,
  *   countries and devices), with a drill-down from a top page, or a typed URL or path,
  *   to that page's numbers and queries.
@@ -12,6 +13,12 @@
  * - Entry editor panel: the entry being edited (once published).
  * - MCP tool `search-console__Site_Stats`: the site overview as JSON.
  * - MCP tool `search-console__Page_Stats`: one URL, path or entry, with its queries.
+ * - MCP tool `search-console__Page_Queries`: the queries one page was shown for, with
+ *   the previous period's numbers for each query.
+ *
+ * Answers share the fields of the analytics plugins (period, previousPeriod, path, url,
+ * metrics, links, cached, fetchedAt). A successful answer can be kept in memory for a few
+ * minutes (cacheMinutes) to spare the API quota; that cache is never written anywhere.
  *
  * Every route needs EmDash's content:read_drafts permission (contributors and up),
  * so the site's writers can see the numbers without a Google account on the property.
@@ -22,6 +29,25 @@
  * page (a secret field, which needs EMDASH_ENCRYPTION_KEY) or a Workers secret
  * (GOOGLE_SERVICE_ACCOUNT_KEY by default, which other Google plugins can share).
  */
+import {
+	type CommonFields,
+	type Failure,
+	type Metric,
+	ShortCache,
+	commonOutputShape,
+	fail,
+	hashKey,
+	isRecord,
+	localDate,
+	metric,
+	metricsBlock,
+	parseCacheMinutes,
+	parseTarget,
+	periodText,
+	periods,
+	targetUrl,
+	text,
+} from "@mosugi/emdash-analytics-shared";
 import { z } from "astro/zod";
 import { definePlugin } from "emdash";
 import type { PluginDescriptor, RouteContext } from "emdash";
@@ -41,6 +67,11 @@ const DAY_MS = 86_400_000;
 const MAX_DAYS = 480;
 const DEFAULT_DAYS = 28;
 const DEFAULT_TOP = 10;
+const DEFAULT_CACHE_MINUTES = 10;
+const DEFAULT_QUERY_LIMIT = 20;
+const MAX_QUERY_LIMIT = 100;
+/** Most query rows read to sort by impressions and to find each query's previous numbers. */
+const MAX_QUERY_ROWS = 1000;
 const PERIODS = [7, 28, 90];
 const WIDGET_ID = "overview";
 const WIDGET_DAYS = 7;
@@ -58,7 +89,11 @@ export interface SearchConsoleOptions {
 	linkPeriod?: boolean;
 	/** Collections that get the entry editor panel. Default: all. */
 	collections?: string[];
+	/** Minutes to keep an answer in memory (0-60, default 10). The settings page value wins when set. */
+	cacheMinutes?: number;
 }
+
+export { parseTarget };
 
 export function searchConsolePlugin(options: SearchConsoleOptions = {}): PluginDescriptor<SearchConsoleOptions> {
 	return {
@@ -72,12 +107,6 @@ export function searchConsolePlugin(options: SearchConsoleOptions = {}): PluginD
 
 // ---------------------------------------------------------------------------
 // Shapes
-
-interface Failure {
-	ok: false;
-	error: string;
-	message: string;
-}
 
 export interface Metrics {
 	clicks: number;
@@ -94,7 +123,7 @@ export type PageRow = Metrics & { page: string };
 export type CountryRow = Metrics & { country: string };
 export type DeviceRow = Metrics & { device: string };
 
-export interface PageStats extends Metrics {
+export interface PageStats extends Metrics, CommonFields {
 	ok: true;
 	/** The page URL as asked for (host and path). Null host: every host of the property. */
 	host: string | null;
@@ -111,7 +140,7 @@ export interface PageStats extends Metrics {
 	note: string;
 }
 
-export interface SiteStats extends Metrics {
+export interface SiteStats extends Metrics, CommonFields {
 	ok: true;
 	siteUrl: string;
 	/** Host counted, or null when the whole property was counted. */
@@ -124,6 +153,22 @@ export interface SiteStats extends Metrics {
 	pages: PageRow[];
 	countries: CountryRow[];
 	devices: DeviceRow[];
+	searchConsoleUrl: string;
+	note: string;
+}
+
+/** A query with its numbers in the previous period (null when it had no impressions there, or fell outside the rows read). */
+export type QueryCompareRow = QueryRow & { previous: Metrics | null };
+
+export interface QueryStats extends CommonFields {
+	ok: true;
+	host: string | null;
+	path: string;
+	days: number;
+	from: string;
+	to: string;
+	sort: "impressions" | "clicks";
+	queries: QueryCompareRow[];
 	searchConsoleUrl: string;
 	note: string;
 }
@@ -141,6 +186,7 @@ interface Config {
 	defaultHost: string | null;
 	account: ServiceAccount;
 	linkPeriod: boolean;
+	cacheMinutes: number;
 }
 
 interface TokenCache {
@@ -159,22 +205,11 @@ interface Deps {
 interface State {
 	deps: Deps;
 	tokens: TokenCache;
+	cache: ShortCache;
 }
 
 const NOTE =
-	"Google Search Console, web search. Days are Pacific time; the last two or three days are preliminary and fill in later. Position is the average position (1 is the top). Queries leave out rare, anonymized ones, so query rows add up to less than the totals.";
-
-function fail(error: string, message: string): Failure {
-	return { ok: false, error, message };
-}
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-	return typeof value === "object" && value !== null && !Array.isArray(value);
-}
-
-function text(value: unknown): string | null {
-	return typeof value === "string" && value.trim() ? value.trim() : null;
-}
+	"Google Search Console, web search. The period is complete days ending yesterday in Pacific time; the last two or three days are preliminary and fill in later. Position is the average position (1 is the top). Queries leave out rare, anonymized ones, so query rows add up to less than the totals.";
 
 function num(value: unknown): number {
 	return typeof value === "number" && Number.isFinite(value) ? value : 0;
@@ -182,25 +217,6 @@ function num(value: unknown): number {
 
 // ---------------------------------------------------------------------------
 // Pure helpers (exported for tests)
-
-/** Split a URL or a site path into host and path. Query and fragment are dropped. */
-export function parseTarget(target: string, defaultHost: string | null = null): { host: string | null; path: string } | null {
-	const value = target.trim();
-	if (/^https?:\/\//i.test(value)) {
-		let url: URL;
-		try {
-			url = new URL(value);
-		} catch {
-			return null;
-		}
-		return { host: url.hostname.toLowerCase(), path: url.pathname || "/" };
-	}
-	if (value.startsWith("/")) {
-		const path = value.replace(/[?#].*$/, "") || "/";
-		return { host: defaultHost ? defaultHost.toLowerCase() : null, path };
-	}
-	return null;
-}
 
 /** The domain of a domain property, or the host of a URL-prefix property. */
 export function propertyHost(siteUrl: string): string | null {
@@ -230,14 +246,43 @@ export function hostRegex(host: string): string {
 
 /** YYYY-MM-DD of a time in Pacific time, as Search Console counts days. */
 export function dataDate(time: number): string {
-	return new Intl.DateTimeFormat("en-CA", { timeZone: DATA_TIME_ZONE, year: "numeric", month: "2-digit", day: "2-digit" }).format(new Date(time));
+	return localDate(time, DATA_TIME_ZONE);
 }
 
-/** The last `days` days, ending today (Pacific time). */
+/** The last `days` complete days, ending yesterday (Pacific time). */
 export function dateRange(days: number, now: number): { from: string; to: string } {
-	const to = dataDate(now);
-	const from = new Date(Date.parse(`${to}T00:00:00Z`) - (days - 1) * DAY_MS).toISOString().slice(0, 10);
-	return { from, to };
+	const { period } = periods(days, now, DATA_TIME_ZONE);
+	return { from: period.start, to: period.end };
+}
+
+/** The `days` days right before dateRange. */
+export function previousRange(days: number, now: number): { from: string; to: string } {
+	const { previousPeriod } = periods(days, now, DATA_TIME_ZONE);
+	return { from: previousPeriod.start, to: previousPeriod.end };
+}
+
+/** The four numbers as shared metrics, with the previous period's when known. Position is null without impressions. */
+export function metricList(current: Metrics, previous: Metrics | null): Metric[] {
+	const position = (m: Metrics) => (m.impressions > 0 ? m.position : null);
+	return [
+		metric("clicks", "クリック数", "count", current.clicks, previous ? previous.clicks : null),
+		metric("impressions", "表示回数", "count", current.impressions, previous ? previous.impressions : null),
+		metric("ctr", "クリック率", "ratio", current.ctr, previous ? previous.ctr : null),
+		metric("position", "平均掲載順位", "position", position(current), previous ? position(previous) : null),
+	];
+}
+
+/**
+ * Queries of one page with their previous numbers. Rows are sorted by `sort` (Search
+ * Console returns them by clicks), and the first `limit` are kept.
+ */
+export function compareQueries(current: unknown, previous: unknown, sort: "impressions" | "clicks", limit: number): QueryCompareRow[] {
+	const before = new Map(rows(previous).map((r) => [key(r), metrics(r)]));
+	const other = sort === "impressions" ? "clicks" : "impressions";
+	return keyed(current, "query")
+		.sort((a, b) => b[sort] - a[sort] || b[other] - a[other] || a.query.localeCompare(b.query))
+		.slice(0, limit)
+		.map((r) => ({ ...r, previous: before.get(r.query) ?? null }));
 }
 
 /** Body of one searchAnalytics.query request. */
@@ -352,7 +397,7 @@ async function accessToken(ctx: RouteContext, config: Config, state: State): Pro
 	try {
 		assertion = await signAssertion(config.account, now);
 	} catch {
-		return fail("INVALID_KEY", "The service account key's private_key could not be read. Paste the whole JSON key file.");
+		return fail("NOT_CONFIGURED", "The service account key's private_key could not be read. Paste the whole JSON key file.");
 	}
 	let response: Response;
 	try {
@@ -362,7 +407,7 @@ async function accessToken(ctx: RouteContext, config: Config, state: State): Pro
 			body: `grant_type=${encodeURIComponent("urn:ietf:params:oauth:grant-type:jwt-bearer")}&assertion=${encodeURIComponent(assertion)}`,
 		});
 	} catch (error) {
-		return fail("GOOGLE_UNREACHABLE", `Could not reach Google: ${error instanceof Error ? error.message : String(error)}`);
+		return fail("UNREACHABLE", `Could not reach Google: ${error instanceof Error ? error.message : String(error)}`);
 	}
 	const body: unknown = await response.json().catch(() => null);
 	const token = isRecord(body) ? text(body.access_token) : null;
@@ -376,6 +421,14 @@ async function accessToken(ctx: RouteContext, config: Config, state: State): Pro
 
 // ---------------------------------------------------------------------------
 // Configuration and fetching
+
+async function rawSetting(ctx: RouteContext, name: string): Promise<unknown> {
+	try {
+		return await ctx.settings?.get<unknown>(name);
+	} catch {
+		return undefined;
+	}
+}
 
 async function setting(ctx: RouteContext, name: string): Promise<string | null> {
 	try {
@@ -406,14 +459,17 @@ async function loadConfig(ctx: RouteContext, options: SearchConsoleOptions, deps
 		return fail("NOT_CONFIGURED", `Set the ${missing.join(" and ")} on the plugin's settings page (or the ${envName} Workers secret for the key).`);
 	}
 	const account = parseServiceAccount(rawKey);
-	if (!account) return fail("INVALID_KEY", "The service account key is not a JSON key file with client_email and private_key.");
-	return { siteUrl, hostname, defaultHost: hostname ?? propertyHost(siteUrl), account, linkPeriod: options.linkPeriod === true };
+	if (!account) return fail("NOT_CONFIGURED", "The service account key is not a JSON key file with client_email and private_key.");
+	const cacheMinutes = parseCacheMinutes(await rawSetting(ctx, "cacheMinutes"), parseCacheMinutes(options.cacheMinutes, DEFAULT_CACHE_MINUTES));
+	return { siteUrl, hostname, defaultHost: hostname ?? propertyHost(siteUrl), account, linkPeriod: options.linkPeriod === true, cacheMinutes };
 }
 
-type Query = { dimensions: string[]; rowLimit: number };
+/** One searchAnalytics.query request; `previous` asks for the previous period. */
+type Query = { dimensions: string[]; rowLimit: number; previous?: boolean };
+type Ranges = { range: { from: string; to: string }; previous: { from: string; to: string } };
 
 /** Run several searchAnalytics.query requests on one filter; their bodies in order, or a Failure. */
-async function runQueries(ctx: RouteContext, config: Config, state: State, range: { from: string; to: string }, regex: string | null, queries: Query[]): Promise<unknown[] | Failure> {
+async function runQueries(ctx: RouteContext, config: Config, state: State, ranges: Ranges, regex: string | null, queries: Query[]): Promise<unknown[] | Failure> {
 	const auth = await accessToken(ctx, config, state);
 	if ("ok" in auth) return auth;
 	const http = ctx.http;
@@ -426,10 +482,10 @@ async function runQueries(ctx: RouteContext, config: Config, state: State, range
 				response = await http.fetch(url, {
 					method: "POST",
 					headers: { authorization: `Bearer ${auth.token}`, "content-type": "application/json" },
-					body: JSON.stringify(queryBody({ ...range, dimensions: q.dimensions, regex, rowLimit: q.rowLimit })),
+					body: JSON.stringify(queryBody({ ...(q.previous ? ranges.previous : ranges.range), dimensions: q.dimensions, regex, rowLimit: q.rowLimit })),
 				});
 			} catch (error) {
-				return fail("GOOGLE_UNREACHABLE", `Could not reach Search Console: ${error instanceof Error ? error.message : String(error)}`);
+				return fail("UNREACHABLE", `Could not reach Search Console: ${error instanceof Error ? error.message : String(error)}`);
 			}
 			const body: unknown = await response.json().catch(() => null);
 			if (!response.ok) {
@@ -440,8 +496,11 @@ async function runQueries(ctx: RouteContext, config: Config, state: State, range
 						? ` Add ${config.account.clientEmail} as a user of the property ${config.siteUrl} in Search Console, and enable the Search Console API in its Google Cloud project.`
 						: response.status === 404
 							? " Check the property: sc-domain:example.com for a domain property, or the exact URL prefix with its trailing slash."
-							: "";
-				return fail("GOOGLE_ERROR", `Search Console: ${message}.${hint}`);
+							: response.status === 429
+								? " The Search Console API quota is used up for now; try again later."
+								: "";
+				const code = response.status === 401 || response.status === 403 ? "AUTH_ERROR" : response.status === 429 ? "RATE_LIMITED" : "UPSTREAM_ERROR";
+				return fail(code, `Search Console: ${message}.${hint}`);
 			}
 			return body;
 		}),
@@ -450,47 +509,87 @@ async function runQueries(ctx: RouteContext, config: Config, state: State, range
 	return failure ?? results;
 }
 
+function now(state: State): number {
+	return state.deps.now?.() ?? Date.now();
+}
+
+/**
+ * Keep successful answers in memory for config.cacheMinutes. The key holds the account,
+ * the property, today's date in Pacific time and the question, so a new day never gets
+ * yesterday's answer.
+ */
+async function cached<T extends PageStats | SiteStats | QueryStats>(state: State, config: Config, parts: string[], load: (time: number) => Promise<T | Failure>): Promise<T | Failure> {
+	const key = hashKey([config.account.clientEmail, config.account.privateKey, config.siteUrl, dataDate(now(state)), ...parts]);
+	const result = await state.cache.get(key, config.cacheMinutes, () => now(state), () => load(now(state)));
+	if (!result.value.ok) return result.value;
+	return { ...result.value, cached: result.cached, fetchedAt: new Date(result.fetchedAt).toISOString() };
+}
+
+function rangesFor(days: number, time: number): Ranges {
+	return { range: dateRange(days, time), previous: previousRange(days, time) };
+}
+
+function commonFields(args: { days: number; time: number; target: { host: string | null; path: string } | null; current: Metrics; previous: Metrics | null; link: string }): CommonFields {
+	const { period, previousPeriod } = periods(args.days, args.time, DATA_TIME_ZONE);
+	return {
+		period,
+		previousPeriod,
+		path: args.target?.path ?? null,
+		url: args.target ? targetUrl(args.target) : null,
+		metrics: metricList(args.current, args.previous),
+		links: [{ label: "Search Console で開く", url: args.link }],
+		cached: false,
+		fetchedAt: new Date(args.time).toISOString(),
+	};
+}
+
 async function siteStats(ctx: RouteContext, options: SearchConsoleOptions, state: State, days: number, top: number): Promise<SiteStats | Failure> {
 	const config = await loadConfig(ctx, options, state.deps);
 	if ("ok" in config) return config;
-	const range = dateRange(days, state.deps.now?.() ?? Date.now());
-	const regex = config.hostname ? hostRegex(config.hostname) : null;
-	const result = await runQueries(ctx, config, state, range, regex, [
-		{ dimensions: [], rowLimit: 1 },
-		{ dimensions: ["date"], rowLimit: MAX_DAYS + 10 },
-		{ dimensions: ["query"], rowLimit: top },
-		{ dimensions: ["page"], rowLimit: top },
-		{ dimensions: ["country"], rowLimit: top },
-		{ dimensions: ["device"], rowLimit: top },
-	]);
-	if ("ok" in result) return result;
-	const [total, daily, queries, pages, countries, devices] = result;
-	return {
-		ok: true,
-		siteUrl: config.siteUrl,
-		host: config.hostname,
-		days,
-		...range,
-		...metrics(rows(total)[0]),
-		daily: dailyRows(daily, range.from, range.to),
-		queries: keyed(queries, "query"),
-		pages: keyed(pages, "page"),
-		countries: keyed(countries, "country", upper),
-		devices: keyed(devices, "device", (v) => (v ? v.toLowerCase() : "(unknown)")),
-		searchConsoleUrl: searchConsoleUrl({ siteUrl: config.siteUrl, days, linkPeriod: config.linkPeriod }),
-		note: NOTE,
-	};
+	return cached<SiteStats>(state, config, ["site", config.hostname ?? "", String(days), String(top)], async (time) => {
+		const ranges = rangesFor(days, time);
+		const regex = config.hostname ? hostRegex(config.hostname) : null;
+		const result = await runQueries(ctx, config, state, ranges, regex, [
+			{ dimensions: [], rowLimit: 1 },
+			{ dimensions: ["date"], rowLimit: MAX_DAYS + 10 },
+			{ dimensions: ["query"], rowLimit: top },
+			{ dimensions: ["page"], rowLimit: top },
+			{ dimensions: ["country"], rowLimit: top },
+			{ dimensions: ["device"], rowLimit: top },
+			{ dimensions: [], rowLimit: 1, previous: true },
+		]);
+		if ("ok" in result) return result;
+		const [total, daily, queries, pages, countries, devices, previous] = result;
+		const current = metrics(rows(total)[0]);
+		const link = searchConsoleUrl({ siteUrl: config.siteUrl, days, linkPeriod: config.linkPeriod });
+		return {
+			ok: true,
+			siteUrl: config.siteUrl,
+			host: config.hostname,
+			days,
+			...ranges.range,
+			...current,
+			...commonFields({ days, time, target: null, current, previous: metrics(rows(previous)[0]), link }),
+			daily: dailyRows(daily, ranges.range.from, ranges.range.to),
+			queries: keyed(queries, "query"),
+			pages: keyed(pages, "page"),
+			countries: keyed(countries, "country", upper),
+			devices: keyed(devices, "device", (v) => (v ? v.toLowerCase() : "(unknown)")),
+			searchConsoleUrl: link,
+			note: NOTE,
+		};
+	});
 }
 
 /** Resolve a URL, a path, or an entry to host and path. */
 async function resolveTarget(ctx: RouteContext, config: Config, input: { url?: string; collection?: string; id?: string }): Promise<{ host: string | null; path: string } | Failure> {
 	if (input.url) {
-		return parseTarget(input.url, config.defaultHost) ?? fail("INVALID_URL", "Give a full URL (https://…) or a path starting with /.");
+		return parseTarget(input.url, config.defaultHost) ?? fail("INVALID_INPUT", "Give a full URL (https://…) or a path starting with /.");
 	}
 	if (input.collection && input.id) {
 		const url = await ctx.content?.getPublicUrl?.(input.collection, input.id);
 		if (!url) return fail("NO_PUBLIC_URL", "This entry has no public URL (not published, or its collection has no public route).");
-		return parseTarget(url, config.defaultHost) ?? fail("INVALID_URL", `Unexpected public URL: ${url}`);
+		return parseTarget(url, config.defaultHost) ?? fail("INVALID_INPUT", `Unexpected public URL: ${url}`);
 	}
 	return fail("INVALID_INPUT", "Give url (a URL or a path), or collection and id.");
 }
@@ -505,29 +604,77 @@ async function pageStats(
 	if ("ok" in config) return config;
 	const target = await resolveTarget(ctx, config, input);
 	if ("ok" in target) return target;
-	const range = dateRange(input.days, state.deps.now?.() ?? Date.now());
-	const limit = Math.max(input.top, 1);
-	const result = await runQueries(ctx, config, state, range, pageRegex(target.host, target.path), [
-		{ dimensions: [], rowLimit: 1 },
-		{ dimensions: ["date"], rowLimit: MAX_DAYS + 10 },
-		{ dimensions: ["query"], rowLimit: limit },
-		{ dimensions: ["country"], rowLimit: limit },
-	]);
-	if ("ok" in result) return result;
-	const [total, daily, queries, countries] = result;
-	return {
-		ok: true,
-		host: target.host,
-		path: target.path,
-		days: input.days,
-		...range,
-		...metrics(rows(total)[0]),
-		daily: dailyRows(daily, range.from, range.to),
-		queries: input.top === 0 ? [] : keyed(queries, "query"),
-		countries: input.top === 0 ? [] : keyed(countries, "country", upper),
-		searchConsoleUrl: searchConsoleUrl({ siteUrl: config.siteUrl, page: target, days: input.days, linkPeriod: config.linkPeriod }),
-		note: NOTE,
-	};
+	return cached<PageStats>(state, config, ["page", target.host ?? "", target.path, String(input.days), String(input.top)], async (time) => {
+		const ranges = rangesFor(input.days, time);
+		const result = await runQueries(ctx, config, state, ranges, pageRegex(target.host, target.path), [
+			{ dimensions: [], rowLimit: 1 },
+			{ dimensions: ["date"], rowLimit: MAX_DAYS + 10 },
+			{ dimensions: [], rowLimit: 1, previous: true },
+			...(input.top > 0
+				? [
+						{ dimensions: ["query"], rowLimit: input.top },
+						{ dimensions: ["country"], rowLimit: input.top },
+					]
+				: []),
+		]);
+		if ("ok" in result) return result;
+		const [total, daily, previous, queries, countries] = result;
+		const current = metrics(rows(total)[0]);
+		const link = searchConsoleUrl({ siteUrl: config.siteUrl, page: target, days: input.days, linkPeriod: config.linkPeriod });
+		return {
+			ok: true,
+			host: target.host,
+			...ranges.range,
+			days: input.days,
+			...current,
+			...commonFields({ days: input.days, time, target, current, previous: metrics(rows(previous)[0]), link }),
+			path: target.path,
+			daily: dailyRows(daily, ranges.range.from, ranges.range.to),
+			queries: input.top === 0 ? [] : keyed(queries, "query"),
+			countries: input.top === 0 ? [] : keyed(countries, "country", upper),
+			searchConsoleUrl: link,
+			note: NOTE,
+		};
+	});
+}
+
+async function pageQueries(
+	ctx: RouteContext,
+	options: SearchConsoleOptions,
+	state: State,
+	input: { url?: string; collection?: string; id?: string; days: number; limit: number; sort: "impressions" | "clicks" },
+): Promise<QueryStats | Failure> {
+	const config = await loadConfig(ctx, options, state.deps);
+	if ("ok" in config) return config;
+	const target = await resolveTarget(ctx, config, input);
+	if ("ok" in target) return target;
+	return cached<QueryStats>(state, config, ["queries", target.host ?? "", target.path, String(input.days), String(input.limit), input.sort], async (time) => {
+		const ranges = rangesFor(input.days, time);
+		// Search Console returns rows by clicks: read more to sort by impressions, and to find each query in the previous period.
+		const wide = Math.min(Math.max(input.limit * 5, 250), MAX_QUERY_ROWS);
+		const result = await runQueries(ctx, config, state, ranges, pageRegex(target.host, target.path), [
+			{ dimensions: [], rowLimit: 1 },
+			{ dimensions: [], rowLimit: 1, previous: true },
+			{ dimensions: ["query"], rowLimit: input.sort === "clicks" ? input.limit : wide },
+			{ dimensions: ["query"], rowLimit: wide, previous: true },
+		]);
+		if ("ok" in result) return result;
+		const [total, previous, queries, previousQueries] = result;
+		const current = metrics(rows(total)[0]);
+		const link = searchConsoleUrl({ siteUrl: config.siteUrl, page: target, days: input.days, linkPeriod: config.linkPeriod });
+		return {
+			ok: true,
+			host: target.host,
+			...ranges.range,
+			days: input.days,
+			sort: input.sort,
+			...commonFields({ days: input.days, time, target, current, previous: metrics(rows(previous)[0]), link }),
+			path: target.path,
+			queries: compareQueries(queries, previousQueries, input.sort, input.limit),
+			searchConsoleUrl: link,
+			note: NOTE,
+		};
+	});
 }
 
 // ---------------------------------------------------------------------------
@@ -535,37 +682,64 @@ async function pageStats(
 
 type Blocks = Array<Record<string, unknown>>;
 
-const CONTEXT_NOTE = "Google Search Console のウェブ検索。日付は太平洋時間で、直近2〜3日は速報値です。";
+const CONTEXT_NOTE = "Google Search Console のウェブ検索。昨日までの日数（太平洋時間）で、直近2〜3日は速報値です。";
 
 function failureBlocks(failure: Failure): Blocks {
-	const settings = failure.error === "NOT_CONFIGURED" || failure.error === "INVALID_KEY";
+	const settings = failure.error === "NOT_CONFIGURED";
 	return [
 		{ type: "banner", variant: "error", title: settings ? "設定が必要です" : "取得できませんでした", description: failure.message },
 		...(settings ? [{ type: "actions", elements: [{ type: "link", label: "設定を開く", target: { kind: "plugin-settings" } }] }] : []),
 	];
 }
 
-function openLink(stats: { searchConsoleUrl: string }): Record<string, unknown> {
-	return { type: "actions", elements: [{ type: "link", label: "Search Console で開く", target: { kind: "external", url: stats.searchConsoleUrl } }] };
+function openLink(stats: CommonFields): Record<string, unknown> {
+	return { type: "actions", elements: stats.links.map((l) => ({ type: "link", label: l.label, target: { kind: "external", url: l.url } })) };
 }
 
 const percent = (ctr: number) => `${(ctr * 100).toFixed(1)}%`;
 const rank = (position: number) => (position > 0 ? position.toFixed(1) : "-");
 
-function totalsBlock(stats: Metrics & { days: number }, compact = false): Record<string, unknown> {
-	const description = `直近${stats.days}日`;
+/** The shared metrics with their change. Compact (the widget) shows clicks and impressions only. */
+function totalsBlock(stats: CommonFields, compact = false): Record<string, unknown> {
+	return metricsBlock(compact ? stats.metrics.filter((m) => m.name === "clicks" || m.name === "impressions") : stats.metrics);
+}
+
+/** Change of a count against the previous period, or "新規" for a query that had none. */
+function countChange(value: number, previous: number | null): string {
+	if (previous === null || previous === 0) return value > 0 ? "新規" : "-";
+	const change = value - previous;
+	return `${change > 0 ? "+" : change < 0 ? "−" : "±"}${Math.abs(change).toLocaleString("ja-JP")}`;
+}
+
+/** Change of an average position; a smaller number is better, so going up the ranking reads as ↑. */
+function positionChange(value: number, previous: number | null): string {
+	if (previous === null || previous === 0 || value === 0) return "-";
+	const change = Math.round((value - previous) * 10) / 10;
+	return change < 0 ? `↑${Math.abs(change).toFixed(1)}` : change > 0 ? `↓${change.toFixed(1)}` : "±0";
+}
+
+/** Queries of one page with impressions, clicks, position and the change from the previous period. */
+export function queriesTable(stats: QueryStats): Record<string, unknown> {
 	return {
-		type: "stats",
-		items: [
-			{ label: "クリック数", value: stats.clicks, description },
-			{ label: "表示回数", value: stats.impressions, description },
-			...(compact
-				? []
-				: [
-						{ label: "CTR", value: percent(stats.ctr), description },
-						{ label: "平均掲載順位", value: rank(stats.position), description },
-					]),
+		type: "table",
+		page_action_id: "page_queries",
+		columns: [
+			{ key: "query", label: "検索キーワード" },
+			{ key: "impressions", label: "表示", format: "number" },
+			{ key: "impressionsChange", label: "表示の増減" },
+			{ key: "clicks", label: "クリック", format: "number" },
+			{ key: "position", label: "順位" },
+			{ key: "positionChange", label: "順位の変化" },
 		],
+		rows: stats.queries.map((q) => ({
+			query: q.query,
+			impressions: q.impressions,
+			impressionsChange: countChange(q.impressions, q.previous?.impressions ?? null),
+			clicks: q.clicks,
+			position: rank(q.position),
+			positionChange: positionChange(q.position, q.previous?.position ?? null),
+		})),
+		empty_text: "データがありません",
 	};
 }
 
@@ -620,7 +794,7 @@ export function pageBlocks(stats: PageStats | Failure, compact = false): Blocks 
 	if (!stats.ok) return failureBlocks(stats);
 	const blocks: Blocks = [totalsBlock(stats), dailyChart(stats.daily, compact ? 160 : 260), table("queries", "検索キーワード", stats.queries, (r) => r.query, compact)];
 	if (!compact) blocks.push(table("countries", "国", stats.countries, (r) => r.country));
-	blocks.push({ type: "context", text: `${pageLabel(stats)}。${CONTEXT_NOTE}` }, openLink(stats));
+	blocks.push({ type: "context", text: `${pageLabel(stats)}、${periodText(stats.period)}と前期間 ${periodText(stats.previousPeriod)}。${CONTEXT_NOTE}` }, openLink(stats));
 	return blocks;
 }
 
@@ -668,13 +842,13 @@ export function siteBlocks(stats: SiteStats | Failure, compact = false): Blocks 
 			type: "columns",
 			columns: [[table("countries", "国", stats.countries, (r) => r.country, true)], [table("devices", "端末", stats.devices, (r) => r.device, true)]],
 		},
-		{ type: "context", text: `${stats.host ?? stats.siteUrl}。${CONTEXT_NOTE}` },
+		{ type: "context", text: `${stats.host ?? stats.siteUrl}、${periodText(stats.period)}と前期間 ${periodText(stats.previousPeriod)}。${CONTEXT_NOTE}` },
 		openLink(stats),
 	];
 }
 
 function periodOptions() {
-	return PERIODS.map((d) => ({ label: `直近${d}日`, value: String(d) }));
+	return PERIODS.map((d) => ({ label: `昨日までの${d}日`, value: String(d) }));
 }
 
 function periodButtons(actionId: string, days: number): Record<string, unknown> {
@@ -705,7 +879,7 @@ const HEADER = { type: "header", text: "Search Console" };
 
 async function sitePage(ctx: RouteContext, options: SearchConsoleOptions, state: State, days: number): Promise<{ blocks: Blocks }> {
 	const stats = await siteStats(ctx, options, state, days, DEFAULT_TOP);
-	if (!stats.ok && (stats.error === "NOT_CONFIGURED" || stats.error === "INVALID_KEY")) return { blocks: [HEADER, ...failureBlocks(stats)] };
+	if (!stats.ok && stats.error === "NOT_CONFIGURED") return { blocks: [HEADER, ...failureBlocks(stats)] };
 	return { blocks: [HEADER, periodButtons("site_period", days), ...siteBlocks(stats), { type: "divider" }, pageForm("", days)] };
 }
 
@@ -745,8 +919,21 @@ async function editorPanel(ctx: RouteContext, options: SearchConsoleOptions, sta
 	const days = isRecord(input) && input.type === "block_action" && input.action_id === "period" ? clampDays(input.value) : DEFAULT_DAYS;
 	const url = await ctx.content?.getPublicUrl?.(entry.collection, entry.id);
 	if (!url) return { blocks: [{ type: "context", text: "公開すると検索の数字を表示します。" }] };
-	const stats = await pageStats(ctx, options, state, { url, days, top: 5 });
-	return { blocks: [periodButtons("period", days), ...pageBlocks(stats, true)] };
+	const [stats, queries] = await Promise.all([
+		pageStats(ctx, options, state, { url, days, top: 0 }),
+		pageQueries(ctx, options, state, { url, days, limit: 10, sort: "impressions" }),
+	]);
+	if (!stats.ok) return { blocks: [periodButtons("period", days), ...failureBlocks(stats)] };
+	return {
+		blocks: [
+			periodButtons("period", days),
+			totalsBlock(stats),
+			dailyChart(stats.daily, 160),
+			...(queries.ok ? [queriesTable(queries)] : failureBlocks(queries)),
+			{ type: "context", text: `${periodText(stats.period)}、前期間 ${periodText(stats.previousPeriod)}と比べた値。${CONTEXT_NOTE}` },
+			openLink(stats),
+		],
+	};
 }
 
 // ---------------------------------------------------------------------------
@@ -757,7 +944,7 @@ const pageStatsInput = z
 		url: z.string().min(1).optional().describe("Full URL (https://example.com/posts/hello) or site path (/posts/hello)."),
 		collection: z.string().min(1).optional().describe("With id: an entry; its public URL is used."),
 		id: z.string().min(1).optional(),
-		days: z.number().int().min(1).max(MAX_DAYS).default(DEFAULT_DAYS).describe(`Days back, ending today (Pacific time), 1-${MAX_DAYS}.`),
+		days: z.number().int().min(1).max(MAX_DAYS).default(DEFAULT_DAYS).describe(`Complete days ending yesterday (Pacific time), 1-${MAX_DAYS}. The previous period has the same length.`),
 		top: z.number().int().min(0).max(50).default(DEFAULT_TOP).describe("How many queries and countries to return (0 for none)."),
 	})
 	.refine((v) => v.url !== undefined || (v.collection !== undefined && v.id !== undefined), {
@@ -765,16 +952,27 @@ const pageStatsInput = z
 	});
 
 const siteStatsInput = z.object({
-	days: z.number().int().min(1).max(MAX_DAYS).default(DEFAULT_DAYS).describe(`Days back, ending today (Pacific time), 1-${MAX_DAYS}.`),
+	days: z.number().int().min(1).max(MAX_DAYS).default(DEFAULT_DAYS).describe(`Complete days ending yesterday (Pacific time), 1-${MAX_DAYS}. The previous period has the same length.`),
 	top: z.number().int().min(1).max(50).default(DEFAULT_TOP).describe("How many rows to return for queries, pages, countries and devices."),
 });
+
+const pageQueriesInput = z
+	.object({
+		url: z.string().min(1).optional().describe("Full URL (https://example.com/posts/hello) or site path (/posts/hello)."),
+		collection: z.string().min(1).optional().describe("With id: an entry; its public URL is used."),
+		id: z.string().min(1).optional(),
+		days: z.number().int().min(1).max(MAX_DAYS).default(DEFAULT_DAYS).describe(`Complete days ending yesterday (Pacific time), 1-${MAX_DAYS}. The previous period has the same length.`),
+		limit: z.number().int().min(1).max(MAX_QUERY_LIMIT).default(DEFAULT_QUERY_LIMIT).describe(`How many queries to return, 1-${MAX_QUERY_LIMIT}.`),
+		sort: z.enum(["impressions", "clicks"]).default("impressions").describe("Order of the queries: most impressions or most clicks first."),
+	})
+	.refine((v) => v.url !== undefined || (v.collection !== undefined && v.id !== undefined), {
+		message: "Give url, or collection and id.",
+	});
 
 const metricShape = { clicks: z.number(), impressions: z.number(), ctr: z.number(), position: z.number() };
 const keyedRows = (field: string) => z.array(z.object({ [field]: z.string(), ...metricShape }));
 const common = {
-	ok: z.boolean(),
-	error: z.string().optional(),
-	message: z.string().optional(),
+	...commonOutputShape,
 	host: z.string().nullable().optional(),
 	days: z.number().optional(),
 	from: z.string().optional(),
@@ -797,13 +995,25 @@ const siteStatsOutput = z.object({
 	devices: keyedRows("device").optional(),
 });
 
-const pageStatsOutput = z.object({ ...common, path: z.string().optional() });
+const pageStatsOutput = z.object(common);
+
+const pageQueriesOutput = z.object({
+	...commonOutputShape,
+	host: z.string().nullable().optional(),
+	days: z.number().optional(),
+	from: z.string().optional(),
+	to: z.string().optional(),
+	sort: z.enum(["impressions", "clicks"]).optional(),
+	queries: z.array(z.object({ query: z.string(), ...metricShape, previous: z.object(metricShape).nullable() })).optional(),
+	searchConsoleUrl: z.string().optional(),
+	note: z.string().optional(),
+});
 
 // ---------------------------------------------------------------------------
 // Plugin
 
 export function createPlugin(options: SearchConsoleOptions = {}, deps: Deps = {}) {
-	const state: State = { deps, tokens: {} };
+	const state: State = { deps, tokens: {}, cache: new ShortCache() };
 	return definePlugin({
 		id: PLUGIN_ID,
 		version: PLUGIN_VERSION,
@@ -825,6 +1035,14 @@ export function createPlugin(options: SearchConsoleOptions = {}, deps: Deps = {}
 					type: "secret",
 					label: "サービスアカウントの鍵（JSON）",
 					description: "Search Console API を有効にしたプロジェクトのサービスアカウントの JSON 鍵をそのまま貼る。EMDASH_ENCRYPTION_KEY が必要。Workers シークレットで渡す場合は空のまま",
+				},
+				cacheMinutes: {
+					type: "number",
+					label: "キャッシュする時間（分）",
+					description: "API の回数制限対策に、取得した数値をメモリ上に置いておく時間。0〜60 分。0 で毎回取得する。データベースなどには保存しない",
+					default: DEFAULT_CACHE_MINUTES,
+					min: 0,
+					max: 60,
 				},
 			},
 			pages: [{ path: "/", label: "Search Console", icon: "search" }],
@@ -864,12 +1082,22 @@ export function createPlugin(options: SearchConsoleOptions = {}, deps: Deps = {}
 					return pageStats(ctx, options, state, parsed.data);
 				},
 			},
+			"page-queries": {
+				methods: ["POST"],
+				request: { body: "json" },
+				permission: "content:read_drafts",
+				handler: async (ctx): Promise<QueryStats | Failure> => {
+					const parsed = pageQueriesInput.safeParse(ctx.input);
+					if (!parsed.success) return fail("INVALID_INPUT", parsed.error.issues[0]?.message ?? "Invalid input");
+					return pageQueries(ctx, options, state, parsed.data);
+				},
+			},
 		},
 		mcp: {
 			tools: {
 				Site_Stats: {
 					description:
-						"Google Search Console (web search) for the whole site, read live (nothing is stored): clicks, impressions, CTR (0-1) and average position over the last `days` days ending today in Pacific time, a daily series, the top queries, top pages (full URLs), countries (ISO 3166-1 alpha-3) and devices, each with the same four metrics. Counts only the configured hostname's pages when one is set, otherwise the whole property. Use Page_Stats for one page. The last two or three days are preliminary. Query rows leave out anonymized queries. searchConsoleUrl opens the property's performance report (needs a Google login with access to the property).",
+						"Google Search Console (web search) for the whole site, read live (nothing is stored): clicks, impressions, CTR (0-1) and average position over the last `days` complete days ending yesterday in Pacific time (also in metrics, with the previous period of the same length and the change), a daily series, the top queries, top pages (full URLs), countries (ISO 3166-1 alpha-3) and devices, each with the same four metrics. Counts only the configured hostname's pages when one is set, otherwise the whole property. Use Page_Stats for one page. The last two or three days are preliminary. Query rows leave out anonymized queries. searchConsoleUrl (also in links) opens the property's performance report (needs a Google login with access to the property). Answers can come from a short in-memory cache (cached, fetchedAt).",
 					route: "site-stats",
 					input: siteStatsInput,
 					output: siteStatsOutput,
@@ -877,10 +1105,18 @@ export function createPlugin(options: SearchConsoleOptions = {}, deps: Deps = {}
 				},
 				Page_Stats: {
 					description:
-						"Google Search Console (web search) for one page of this site, read live (nothing is stored): clicks, impressions, CTR (0-1), average position, a daily series, and the queries and countries it was shown for, over the last `days` days ending today in Pacific time. Give url (a full URL or a path such as /posts/hello) or collection and id of an entry (its public URL is used; unpublished entries have none). The URL is matched with and without a trailing slash; a path without a host is looked up on the configured hostname, else the property's domain. searchConsoleUrl opens the same page in Search Console's performance report (needs a Google login with access to the property).",
+						"Google Search Console (web search) for one page of this site, read live (nothing is stored): clicks, impressions, CTR (0-1), average position, a daily series, and the queries and countries it was shown for, over the last `days` complete days ending yesterday in Pacific time (totals also in metrics, with the previous period of the same length and the change). Use Page_Queries for the queries compared with the previous period. Give url (a full URL or a path such as /posts/hello) or collection and id of an entry (its public URL is used; unpublished entries have none). The URL is matched with and without a trailing slash; a path without a host is looked up on the configured hostname, else the property's domain. searchConsoleUrl (also in links) opens the same page in Search Console's performance report (needs a Google login with access to the property). Answers can come from a short in-memory cache (cached, fetchedAt).",
 					route: "page-stats",
 					input: pageStatsInput,
 					output: pageStatsOutput,
+					destructive: false,
+				},
+				Page_Queries: {
+					description:
+						"The Google Search (web) queries one page of this site was shown for, read live (nothing is stored): for each query, impressions, clicks, CTR (0-1) and average position (1 is the top) over the last `days` complete days ending yesterday in Pacific time, and `previous` with the same numbers over the previous period of the same length (null when the query had no impressions then, or was outside the rows read). Sorted by impressions (default) or clicks; `limit` rows. Give url (a full URL or a path) or collection and id of an entry. metrics has the page's totals with the previous period. Rare, anonymized queries are left out, so rows add up to less than the totals. Answers can come from a short in-memory cache (cached, fetchedAt).",
+					route: "page-queries",
+					input: pageQueriesInput,
+					output: pageQueriesOutput,
 					destructive: false,
 				},
 			},
