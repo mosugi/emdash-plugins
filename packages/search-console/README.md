@@ -165,7 +165,7 @@ numbers can be read side by side:
 | Field | |
 | --- | --- |
 | `period` | `{ start, end, days, timeZone }`: the days counted, both ends included. Here the last `days` complete days ending yesterday, in `America/Los_Angeles`. |
-| `previousPeriod` | The same number of days right before `period`. |
+| `previousPeriod` | The same number of days right before `period`, or `null` when that reaches past Search Console's 16 months of data. Then every `previous` is `null` too, instead of comparing with days Search Console no longer has. |
 | `path`, `url` | The page's path, and its full URL when the host is known (`null` for the whole site). |
 | `metrics` | `{ name, label, unit, value, previous, change, changeRate }` for `clicks`, `impressions`, `ctr` and `position`. `previous` is the value over `previousPeriod`, `change` is `value - previous`, and `changeRate` is `change / previous` (`null` when `previous` is 0). `unit` is `count`, `ratio` (0 to 1) or `position`; position is `null` without impressions, and a negative change means a better position. |
 | `links` | `{ label, url }`: the same report in Search Console (`searchConsoleUrl`). |
@@ -220,8 +220,9 @@ every isolate has its own, and errors are never kept. Answers from it say
   Search Console fills them in.
 - Query rows leave out anonymized queries, so they add up to less than the
   totals. Site totals are by property; a page's totals are by page.
-- Search Console keeps 16 months of data, hence the 480-day limit; a period
-  near it has a previous period that Search Console no longer has.
+- Search Console keeps 16 months of data, hence the 480-day limit. When the
+  previous period would start more than 16 months ago (about 240 days or more),
+  it is not asked for: `previousPeriod` and every `previous` are `null`.
 - The admin page asks seven queries per view, a page's numbers five, Page_Queries
   four and the editor panel seven (Page_Stats without lists and Page_Queries).
   Cached answers ask none.

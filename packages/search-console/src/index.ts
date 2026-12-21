@@ -65,6 +65,7 @@ const DEFAULT_KEY_ENV = "GOOGLE_SERVICE_ACCOUNT_KEY";
 const DAY_MS = 86_400_000;
 /** Search Console keeps 16 months of data. */
 const MAX_DAYS = 480;
+const HISTORY_MONTHS = 16;
 const DEFAULT_DAYS = 28;
 const DEFAULT_TOP = 10;
 const DEFAULT_CACHE_MINUTES = 10;
@@ -259,6 +260,20 @@ export function dateRange(days: number, now: number): { from: string; to: string
 export function previousRange(days: number, now: number): { from: string; to: string } {
 	const { previousPeriod } = periods(days, now, DATA_TIME_ZONE);
 	return { from: previousPeriod.start, to: previousPeriod.end };
+}
+
+/** First day (Pacific time) still inside Search Console's 16 months of data. */
+export function historyStart(now: number): string {
+	const [y, m, d] = dataDate(now).split("-").map(Number);
+	return new Date(Date.UTC(y, m - 1 - HISTORY_MONTHS, d)).toISOString().slice(0, 10);
+}
+
+/**
+ * True when the whole previous period is inside Search Console's data history. Past it,
+ * missing days would read as zeros, so there is no comparison.
+ */
+export function hasPreviousData(days: number, now: number): boolean {
+	return previousRange(days, now).from >= historyStart(now);
 }
 
 /** The four numbers as shared metrics, with the previous period's when known. Position is null without impressions. */
@@ -466,7 +481,8 @@ async function loadConfig(ctx: RouteContext, options: SearchConsoleOptions, deps
 
 /** One searchAnalytics.query request; `previous` asks for the previous period. */
 type Query = { dimensions: string[]; rowLimit: number; previous?: boolean };
-type Ranges = { range: { from: string; to: string }; previous: { from: string; to: string } };
+/** previous is null when the previous period reaches past Search Console's data history. */
+type Ranges = { range: { from: string; to: string }; previous: { from: string; to: string } | null };
 
 /** Run several searchAnalytics.query requests on one filter; their bodies in order, or a Failure. */
 async function runQueries(ctx: RouteContext, config: Config, state: State, ranges: Ranges, regex: string | null, queries: Query[]): Promise<unknown[] | Failure> {
@@ -477,12 +493,14 @@ async function runQueries(ctx: RouteContext, config: Config, state: State, range
 	const url = `${API_BASE}${encodeURIComponent(config.siteUrl)}/searchAnalytics/query`;
 	const results = await Promise.all(
 		queries.map(async (q): Promise<unknown | Failure> => {
+			const range = q.previous ? ranges.previous : ranges.range;
+			if (!range) return null;
 			let response: Response;
 			try {
 				response = await http.fetch(url, {
 					method: "POST",
 					headers: { authorization: `Bearer ${auth.token}`, "content-type": "application/json" },
-					body: JSON.stringify(queryBody({ ...(q.previous ? ranges.previous : ranges.range), dimensions: q.dimensions, regex, rowLimit: q.rowLimit })),
+					body: JSON.stringify(queryBody({ ...range, dimensions: q.dimensions, regex, rowLimit: q.rowLimit })),
 				});
 			} catch (error) {
 				return fail("UNREACHABLE", `Could not reach Search Console: ${error instanceof Error ? error.message : String(error)}`);
@@ -526,14 +544,19 @@ async function cached<T extends PageStats | SiteStats | QueryStats>(state: State
 }
 
 function rangesFor(days: number, time: number): Ranges {
-	return { range: dateRange(days, time), previous: previousRange(days, time) };
+	return { range: dateRange(days, time), previous: hasPreviousData(days, time) ? previousRange(days, time) : null };
+}
+
+/** The previous period's totals, or null when it was not asked for. */
+function previousTotals(ranges: Ranges, body: unknown): Metrics | null {
+	return ranges.previous ? metrics(rows(body)[0]) : null;
 }
 
 function commonFields(args: { days: number; time: number; target: { host: string | null; path: string } | null; current: Metrics; previous: Metrics | null; link: string }): CommonFields {
 	const { period, previousPeriod } = periods(args.days, args.time, DATA_TIME_ZONE);
 	return {
 		period,
-		previousPeriod,
+		previousPeriod: args.previous ? previousPeriod : null,
 		path: args.target?.path ?? null,
 		url: args.target ? targetUrl(args.target) : null,
 		metrics: metricList(args.current, args.previous),
@@ -569,7 +592,7 @@ async function siteStats(ctx: RouteContext, options: SearchConsoleOptions, state
 			days,
 			...ranges.range,
 			...current,
-			...commonFields({ days, time, target: null, current, previous: metrics(rows(previous)[0]), link }),
+			...commonFields({ days, time, target: null, current, previous: previousTotals(ranges, previous), link }),
 			daily: dailyRows(daily, ranges.range.from, ranges.range.to),
 			queries: keyed(queries, "query"),
 			pages: keyed(pages, "page"),
@@ -627,7 +650,7 @@ async function pageStats(
 			...ranges.range,
 			days: input.days,
 			...current,
-			...commonFields({ days: input.days, time, target, current, previous: metrics(rows(previous)[0]), link }),
+			...commonFields({ days: input.days, time, target, current, previous: previousTotals(ranges, previous), link }),
 			path: target.path,
 			daily: dailyRows(daily, ranges.range.from, ranges.range.to),
 			queries: input.top === 0 ? [] : keyed(queries, "query"),
@@ -668,7 +691,7 @@ async function pageQueries(
 			...ranges.range,
 			days: input.days,
 			sort: input.sort,
-			...commonFields({ days: input.days, time, target, current, previous: metrics(rows(previous)[0]), link }),
+			...commonFields({ days: input.days, time, target, current, previous: previousTotals(ranges, previous), link }),
 			path: target.path,
 			queries: compareQueries(queries, previousQueries, input.sort, input.limit),
 			searchConsoleUrl: link,
@@ -694,6 +717,11 @@ function failureBlocks(failure: Failure): Blocks {
 
 function openLink(stats: CommonFields): Record<string, unknown> {
 	return { type: "actions", elements: stats.links.map((l) => ({ type: "link", label: l.label, target: { kind: "external", url: l.url } })) };
+}
+
+/** The previous period for the footnote, or why there is none. */
+function previousText(stats: CommonFields): string {
+	return stats.previousPeriod ? `と前期間 ${periodText(stats.previousPeriod)}` : "（前期間は Search Console のデータ保持期間の16か月を超えるため比べていません）";
 }
 
 const percent = (ctr: number) => `${(ctr * 100).toFixed(1)}%`;
@@ -794,7 +822,7 @@ export function pageBlocks(stats: PageStats | Failure, compact = false): Blocks 
 	if (!stats.ok) return failureBlocks(stats);
 	const blocks: Blocks = [totalsBlock(stats), dailyChart(stats.daily, compact ? 160 : 260), table("queries", "検索キーワード", stats.queries, (r) => r.query, compact)];
 	if (!compact) blocks.push(table("countries", "国", stats.countries, (r) => r.country));
-	blocks.push({ type: "context", text: `${pageLabel(stats)}、${periodText(stats.period)}と前期間 ${periodText(stats.previousPeriod)}。${CONTEXT_NOTE}` }, openLink(stats));
+	blocks.push({ type: "context", text: `${pageLabel(stats)}、${periodText(stats.period)}${previousText(stats)}。${CONTEXT_NOTE}` }, openLink(stats));
 	return blocks;
 }
 
@@ -842,7 +870,7 @@ export function siteBlocks(stats: SiteStats | Failure, compact = false): Blocks 
 			type: "columns",
 			columns: [[table("countries", "国", stats.countries, (r) => r.country, true)], [table("devices", "端末", stats.devices, (r) => r.device, true)]],
 		},
-		{ type: "context", text: `${stats.host ?? stats.siteUrl}、${periodText(stats.period)}と前期間 ${periodText(stats.previousPeriod)}。${CONTEXT_NOTE}` },
+		{ type: "context", text: `${stats.host ?? stats.siteUrl}、${periodText(stats.period)}${previousText(stats)}。${CONTEXT_NOTE}` },
 		openLink(stats),
 	];
 }
@@ -930,7 +958,7 @@ async function editorPanel(ctx: RouteContext, options: SearchConsoleOptions, sta
 			totalsBlock(stats),
 			dailyChart(stats.daily, 160),
 			...(queries.ok ? [queriesTable(queries)] : failureBlocks(queries)),
-			{ type: "context", text: `${periodText(stats.period)}、前期間 ${periodText(stats.previousPeriod)}と比べた値。${CONTEXT_NOTE}` },
+			{ type: "context", text: `${periodText(stats.period)}${previousText(stats)}。${CONTEXT_NOTE}` },
 			openLink(stats),
 		],
 	};

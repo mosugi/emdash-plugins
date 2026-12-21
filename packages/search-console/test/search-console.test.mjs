@@ -2,7 +2,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 
-const { compareQueries, createPlugin, dataDate, dateRange, hostRegex, metricList, previousRange, pageRegex, parseTarget, propertyHost, queryBody, searchConsoleUrl, signAssertion } = await import(
+const { compareQueries, createPlugin, dataDate, dateRange, hasPreviousData, historyStart, hostRegex, metricList, previousRange, pageRegex, parseTarget, propertyHost, queryBody, searchConsoleUrl, signAssertion } = await import(
   new URL("../dist/index.js", import.meta.url).href
 );
 
@@ -343,4 +343,18 @@ test("answers are cached in memory for cacheMinutes; failures and other keys are
   const retry = await route(failing, "page-stats")(makeCtx({ url: "/" }, { settings: configured }).ctx);
   assert.equal(retry.ok, true);
   assert.equal(retry.cached, false);
+});
+
+test("No comparison when the previous period reaches past 16 months of data", async () => {
+  assert.equal(historyStart(NOW), "2025-08-19");
+  assert.equal(hasPreviousData(240, NOW), true);
+  assert.equal(hasPreviousData(245, NOW), false);
+
+  const plugin = createPlugin({}, deps);
+  const long = makeCtx({ days: 300 }, { settings: configured });
+  const stats = await route(plugin, "site-stats")(long.ctx);
+  assert.equal(stats.ok, true, JSON.stringify(stats));
+  assert.equal(long.calls.filter((c) => c.body).length, 6, "the previous period is not asked for");
+  assert.equal(stats.previousPeriod, null);
+  assert.ok(stats.metrics.every((m) => m.previous === null && m.change === null));
 });
