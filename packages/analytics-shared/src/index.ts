@@ -256,7 +256,6 @@ export function hashKey(parts: string[]): string {
 interface Entry {
 	value: unknown;
 	fetchedAt: number;
-	expires: number;
 }
 
 /**
@@ -272,11 +271,14 @@ export class ShortCache {
 		this.#maxEntries = maxEntries;
 	}
 
-	/** A kept answer that has not expired, or null. */
-	peek<T>(key: string, now: number): { value: T; fetchedAt: number } | null {
+	/**
+	 * A kept answer younger than ttlMinutes, or null. The age is checked against the
+	 * minutes given now, so lowering the setting also shortens answers kept before.
+	 */
+	peek<T>(key: string, now: number, ttlMinutes: number): { value: T; fetchedAt: number } | null {
 		const entry = this.#entries.get(key);
 		if (!entry) return null;
-		if (entry.expires <= now) {
+		if (now - entry.fetchedAt >= ttlMinutes * 60_000) {
 			this.#entries.delete(key);
 			return null;
 		}
@@ -294,7 +296,7 @@ export class ShortCache {
 		load: () => Promise<T>,
 	): Promise<{ value: T; cached: boolean; fetchedAt: number }> {
 		if (ttlMinutes > 0) {
-			const hit = this.peek<T>(key, now());
+			const hit = this.peek<T>(key, now(), ttlMinutes);
 			if (hit) return { ...hit, cached: true };
 		}
 		const running = this.#inflight.get(key);
@@ -305,7 +307,7 @@ export class ShortCache {
 		const promise = (async () => {
 			const fetchedAt = now();
 			const value = await load();
-			if (ttlMinutes > 0 && value.ok) this.#store(key, { value, fetchedAt, expires: fetchedAt + ttlMinutes * 60_000 });
+			if (ttlMinutes > 0 && value.ok) this.#store(key, { value, fetchedAt });
 			return { value: value as unknown, fetchedAt };
 		})();
 		this.#inflight.set(key, promise);

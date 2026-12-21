@@ -130,6 +130,26 @@ test("ShortCache with 0 minutes keeps nothing, and shares concurrent requests", 
 	assert.equal(calls, 3);
 });
 
+test("ShortCache checks a kept answer against the minutes given now", async () => {
+	const cache = new ShortCache();
+	let time = 1_000_000;
+	const now = () => time;
+	let calls = 0;
+	const load = async () => {
+		calls++;
+		return { ok: true, n: calls };
+	};
+	await cache.get("k", 60, now, load);
+	time += 10 * 60_000;
+	const shorter = await cache.get("k", 5, now, load);
+	assert.equal(shorter.cached, false);
+	assert.equal(shorter.value.n, 2);
+	time += 4 * 60_000;
+	assert.equal((await cache.get("k", 5, now, load)).cached, true);
+	assert.equal(cache.peek("k", time, 5).value.n, 2);
+	assert.equal(cache.peek("k", time, 3), null);
+});
+
 test("parseTarget, pathVariants and targetUrl", () => {
 	assert.deepEqual(parseTarget("https://Example.com/posts/a?x=1#y"), { host: "example.com", path: "/posts/a" });
 	assert.deepEqual(parseTarget("/posts/a?x", "Example.com"), { host: "example.com", path: "/posts/a" });
