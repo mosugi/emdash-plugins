@@ -16,17 +16,19 @@ when you ask for them. Nothing is written to the site's database.
   breakdowns such as devices or browsers, they are shown as tables.
 - **Dashboard widget** "Clarity（直近3日）": sessions, users, scroll depth and
   the top 5 pages.
-- **Entry editor panel** "Clarity": the numbers for the entry being edited, once
-  it is published.
-- **MCP tools** `clarity__Site_Stats` (the site and its pages) and
-  `clarity__Page_Stats` (one URL, path or entry), as JSON.
+- **Entry editor panel** "Clarity": links that open Clarity's dashboard,
+  recordings and heatmaps for the entry being edited, right away and without a
+  request, and its numbers once fetched. It shows once the entry is published.
+- **MCP tools** `clarity__Site_Stats` (the site and its pages),
+  `clarity__Page_Stats` (one URL, path or entry) and `clarity__Page_Links`
+  (links to Clarity's screens for one page, without a request), as JSON.
 
 Heatmaps and session recordings stay in Clarity; the API doesn't export them.
 When a project ID is set, every view ends with a "Clarity で開く" link (it
 needs a Clarity login). For the site it opens the project's dashboard; for one
 page it opens the dashboard filtered to sessions that visited that page, with
 links to the page's recordings and heatmaps beside it. The MCP tools return
-them as `dashboardUrl`, `recordingsUrl` and `heatmapsUrl`. The filter is the
+them in `links` (and as `dashboardUrl`, `recordingsUrl` and `heatmapsUrl`). The filter is the
 one Clarity's own screens put in the address (`URL=2;4;<page URL>`, "Visited
 URL is exactly"); Clarity doesn't document it, so it may change.
 
@@ -47,10 +49,10 @@ The plugin is built around those limits:
   `dimension1=URL`, so the page list, any drill-down and every editor panel share
   it: one request per period. The site totals are a second request without a
   dimension, because sessions span pages and page rows can't be added up.
-- **Answers are reused from memory** for 60 minutes (`cacheMinutes`), by every
-  screen and both MCP tools. They live only in the Worker's memory, are never
-  written to the database or KV, and are gone when the isolate is recycled, which
-  can happen sooner. `cached` and `fetchedAt` in the MCP answers say which.
+- **Answers are reused from memory** for 60 minutes by default, by every screen
+  and MCP tool. See [Cache](#cache).
+- **Links cost nothing.** `Page_Links` and the editor panel's links don't ask
+  Clarity.
 
 So the most a period costs is 2 requests per hour, and usually less.
 
@@ -97,10 +99,10 @@ wins over the option.
 | API token | `apiTokenEnv` (name of a Workers secret) | A Data Export API token, see below. |
 | Project ID (optional) | `projectId` | Only for the "Clarity で開く" links. Open the project in Clarity; the address has `/projects/view/<project ID>/`. |
 | Hostname (optional) | `hostname` | The host to list, e.g. `example.com`. The page list shows only this host, and a path given without a host counts on it. Leave it empty to list every host Clarity recorded. The site totals always cover the whole Clarity project. |
+| キャッシュする時間（分） | `cacheMinutes` | Minutes an answer is reused from memory, 0 to 60. Default 60. `0` asks Clarity every time (each press then uses requests). See [Cache](#cache). |
 
 | Option only | |
 | --- | --- |
-| `cacheMinutes` | Minutes an answer is reused from memory. Default 60. `0` asks Clarity every time (each press then uses requests). |
 | `collections` | Collections that get the editor panel. Default: all. |
 
 ```js
@@ -164,8 +166,94 @@ is empty when Clarity has no record of the page in the period. `dashboardUrl`,
 `recordingsUrl` and `heatmapsUrl` open Clarity filtered to the page. It uses at
 most 1 request.
 
-Failures come back as `{ ok: false, error, message }`, e.g. `NOT_CONFIGURED`,
-`RATE_LIMITED`, `NO_PUBLIC_URL` or `CLARITY_ERROR`.
+### `clarity__Page_Links`
+
+| Input | |
+| --- | --- |
+| `url` | Full URL (`https://example.com/posts/hello`) or path (`/posts/hello`). |
+| `collection`, `id` | Instead of `url`: an entry. Its public URL is used. |
+
+The answer has `path`, `url` and `links`: "Clarity で開く" (the dashboard),
+"録画" (recordings) and "ヒートマップ" (heatmaps), each filtered to sessions that
+visited the page, over the last 3 days. It asks Clarity nothing and needs no
+token, only the project ID. Heatmaps and recordings are not fetched; the links
+open them in a browser signed in to Clarity. When a page request is kept in
+memory, the URL Clarity recorded is used for the filter, otherwise the page's
+own URL. Without a known host (a path with no hostname set) only the plain
+dashboard is linked.
+
+### Shared fields
+
+The four analytics plugins of this repository (Cloudflare Web Analytics, Google
+Analytics, Search Console and Clarity) answer in the same shape, so their
+numbers can be read side by side. `Site_Stats` and `Page_Stats` add:
+
+| Field | |
+| --- | --- |
+| `period` | `{ start, end, days, timeZone }`. Clarity counts the `days` × 24 hours before `fetchedAt`, not calendar days, so `start` and `end` are the UTC dates that window touches (three dates for `days: 2`). |
+| `previousPeriod` | Always `null`: the API only covers the last 1 to 3 days, so the period before can't be asked for. |
+| `path`, `url` | The page's path, and its full URL when the host is known (`null` for the whole site). |
+| `metrics` | `{ name, label, unit, value, previous, change, changeRate }` for the metrics below. `previous`, `change` and `changeRate` are always `null`, for the same reason. `unit` is `count`, `ratio` (0 to 1) or `seconds`. |
+| `links` | `{ label, url }`: the Clarity screens above (none without a project ID). |
+| `cached`, `fetchedAt` | Whether the answer came from the [cache](#cache), and when Clarity was asked. |
+
+The older top-level fields (`sessions`, `scrollDepth`, `frictions` and so on)
+stay as they were, with Clarity's 0 to 100 for percentages and scroll depth;
+in `metrics` the same values are ratios from 0 to 1.
+
+Failures come back as `{ ok: false, error, message }`. `error` is one of
+`NOT_CONFIGURED` (no token, or for `Page_Links` no project ID),
+`INVALID_INPUT` (a bad URL or missing input), `NO_PUBLIC_URL`, `NO_NETWORK`,
+`UNREACHABLE` (Clarity could not be reached), `AUTH_ERROR` (the token was
+refused, HTTP 401 or 403), `RATE_LIMITED` (the 10 daily requests are used up)
+or `UPSTREAM_ERROR` (any other error from Clarity). The screens also use
+`NOT_FETCHED` for "nothing fetched yet".
+
+## Metrics
+
+| Name | Label | How Clarity counts it |
+| --- | --- | --- |
+| `sessions` | セッション | Sessions without bot sessions. Clarity's session ends after 30 minutes of inactivity, so one reader can have several. For one page, sessions that visited it. |
+| `users` | ユーザー | Distinct users (Clarity: "total distinct users"). |
+| `pagesPerSession` | ページ/セッション | Pages viewed per session, as Clarity returns it. |
+| `scrollDepth` | スクロール深度 | Average scroll depth as Clarity returns it, as a ratio (0 to 1). |
+| `activeTime`, `totalTime` | エンゲージメント時間（アクティブ／全体） | Clarity's engagement time, active and total, in seconds as Clarity returns it. |
+| `rageClicks` | レイジクリックのあったセッション | Share of sessions where the reader clicked many times in rapid succession in one small area. |
+| `deadClicks` | デッドクリックのあったセッション | Share of sessions with a click that got no visible response and no navigation. |
+| `quickbacks` | クイックバックのあったセッション | Share of sessions where the reader followed a link and came back within a short time. |
+| `excessiveScroll` | 過剰なスクロールのあったセッション | Share of sessions with more vertical scrolling than expected. |
+| `scriptErrors` | スクリプトエラーのあったセッション | Share of sessions with a JavaScript error. |
+| `errorClicks` | エラークリックのあったセッション | Share of sessions with a click followed by a JavaScript error. |
+
+Microsoft's definitions:
+[glossary (sessions)](https://learn.microsoft.com/en-us/clarity/setup-and-installation/glossary-of-terms),
+[behavioral metrics](https://learn.microsoft.com/en-us/clarity/insights/semantic-metrics),
+[Data Export API](https://learn.microsoft.com/en-us/clarity/setup-and-installation/clarity-data-export-api).
+Microsoft doesn't define `pagesPerSession`, `scrollDepth`, `totalTime` and
+`activeTime` in the Data Export API documentation; the plugin passes them on as
+returned.
+
+The same words mean different things in the other analytics plugins:
+
+- **Sessions** here come from Clarity's own tag and cookie. Google Analytics'
+  sessions come from the GA4 tag, and Cloudflare Web Analytics has visits
+  (arrivals from another site or a direct link, without cookies) instead. Ad
+  blockers and consent banners stop each tag differently, so the counts differ.
+- **Users** here are not Google Analytics' active users, which count only
+  users who engaged, and Clarity tells users apart with its own tag.
+- Clarity has no page views in this API; use Google Analytics or Cloudflare Web
+  Analytics for those.
+
+## Cache
+
+Clarity allows 10 requests per project per day, so the plugin keeps each
+successful answer in the Worker's memory for `cacheMinutes` (default 60, at
+most 60), keyed by a hash of the token, the period and the breakdown, and
+shares it between every screen and MCP tool. Nothing is written to the site's
+database, KV or any other storage: the cache lives only as long as the Worker
+isolate, which can be recycled sooner, every isolate has its own, and errors
+are never kept. Answers from it say `cached: true`. Set 0 to ask Clarity every
+time.
 
 ## Notes
 

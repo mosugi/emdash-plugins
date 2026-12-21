@@ -1,4 +1,4 @@
-// Checks Site_Stats, Page_Stats, the memory cache, the admin page, the widget and the editor panel against a mocked plugin context. Run after `pnpm build`.
+// Checks Site_Stats, Page_Stats, Page_Links, the shared output fields, the memory cache, the admin page, the widget and the editor panel against a mocked plugin context. Run after `pnpm build`.
 import assert from "node:assert/strict";
 import { beforeEach, test } from "node:test";
 
@@ -203,13 +203,19 @@ test("missing configuration, bad input and Clarity errors", async () => {
 
   assert.equal((await plugin.routes["page-stats"].handler(makeCtx({ days: 3 }).ctx)).error, "INVALID_INPUT");
   assert.equal((await plugin.routes["site-stats"].handler(makeCtx({ days: 7 }).ctx)).error, "INVALID_INPUT");
-  assert.equal((await plugin.routes["page-stats"].handler(makeCtx({ url: "posts/a" }).ctx)).error, "INVALID_URL");
+  assert.equal((await plugin.routes["page-stats"].handler(makeCtx({ url: "posts/a" }).ctx)).error, "INVALID_INPUT");
 
   const limited = await plugin.routes["site-stats"].handler(makeCtx({}, { status: 429 }).ctx);
   assert.equal(limited.error, "RATE_LIMITED");
   const denied = await plugin.routes["site-stats"].handler(makeCtx({}, { status: 401 }).ctx);
-  assert.equal(denied.error, "CLARITY_ERROR");
+  assert.equal(denied.error, "AUTH_ERROR");
   assert.match(denied.message, /401/);
+  assert.equal((await plugin.routes["site-stats"].handler(makeCtx({}, { status: 500 }).ctx)).error, "UPSTREAM_ERROR");
+  const down = makeCtx({});
+  down.ctx.http.fetch = async () => {
+    throw new Error("offline");
+  };
+  assert.equal((await plugin.routes["site-stats"].handler(down.ctx)).error, "UNREACHABLE");
 
   const unpublished = makeCtx({ collection: "posts", id: "1" }, { publicUrl: null });
   assert.equal((await plugin.routes["page-stats"].handler(unpublished.ctx)).error, "NO_PUBLIC_URL");
@@ -349,8 +355,94 @@ test("page links open Clarity filtered to the page", async () => {
 
 test("the MCP tools are declared", () => {
   const plugin = createPlugin();
-  assert.deepEqual(Object.keys(plugin.mcp.tools).sort(), ["Page_Stats", "Site_Stats"]);
+  assert.deepEqual(Object.keys(plugin.mcp.tools).sort(), ["Page_Links", "Page_Stats", "Site_Stats"]);
+  assert.equal(plugin.mcp.tools.Page_Links.route, "page-links");
+  assert.equal(plugin.admin.settingsSchema.cacheMinutes.default, 60);
+  assert.equal(plugin.admin.settingsSchema.cacheMinutes.max, 60);
   assert.equal(plugin.mcp.tools.Site_Stats.route, "site-stats");
   assert.equal(plugin.mcp.tools.Page_Stats.destructive, false);
   assert.deepEqual(plugin.allowedHosts, ["www.clarity.ms"]);
+});
+
+test("answers carry the shared fields, without a previous period", async () => {
+  const now = Date.parse("2026-12-20T03:00:00Z");
+  const plugin = createPlugin({ hostname: "example.com", projectId: "proj" }, { env: {}, now: () => now });
+  const site = await plugin.routes["site-stats"].handler(makeCtx({ days: 2 }).ctx);
+  assert.deepEqual(site.period, { start: "2026-12-18", end: "2026-12-20", days: 2, timeZone: "UTC" });
+  assert.equal(site.previousPeriod, null);
+  assert.equal(site.path, null);
+  assert.equal(site.url, null);
+  assert.equal(site.fetchedAt, "2026-12-20T03:00:00.000Z");
+  const byName = Object.fromEntries(site.metrics.map((m) => [m.name, m]));
+  assert.deepEqual(byName.sessions, { name: "sessions", label: "セッション", unit: "count", value: 100, previous: null, change: null, changeRate: null });
+  // Ratios are 0-1 in metrics; the older fields keep Clarity's 0-100.
+  assert.equal(byName.scrollDepth.value, 0.625);
+  assert.equal(site.scrollDepth, 62.5);
+  assert.equal(byName.deadClicks.value, 0.1);
+  assert.equal(byName.quickbacks.value, null);
+  assert.ok(site.metrics.every((m) => m.previous === null));
+  assert.deepEqual(site.links, [{ label: "Clarity で開く", url: "https://clarity.microsoft.com/projects/view/proj/dashboard?date=Last%203%20days" }]);
+  assert.match(site.note, /previousPeriod and every metric's previous value are null/);
+
+  const page = await plugin.routes["page-stats"].handler(makeCtx({ url: "/posts/hello/", days: 2 }).ctx);
+  assert.equal(page.path, "/posts/hello/");
+  assert.equal(page.url, "https://example.com/posts/hello/");
+  assert.deepEqual(page.links.map((l) => l.label), ["Clarity で開く", "録画", "ヒートマップ"]);
+  assert.equal(page.links[2].url, page.heatmapsUrl);
+  assert.equal(page.cached, true);
+});
+
+test("Page_Links asks Clarity nothing", async () => {
+  const enc = (u) => encodeURIComponent(`2;4;${u}`);
+  const plugin = createPlugin({ projectId: "proj", hostname: "example.com" }, { env: {} });
+  // No token needed, and the page's own URL is the filter when nothing is kept.
+  const fresh = makeCtx({ url: "/posts/hello/" }, { settings: {} });
+  const out = await plugin.routes["page-links"].handler(fresh.ctx);
+  assert.equal(fresh.calls.length, 0);
+  assert.equal(out.ok, true, JSON.stringify(out));
+  assert.equal(out.path, "/posts/hello/");
+  assert.equal(out.url, "https://example.com/posts/hello/");
+  assert.deepEqual(out.links.map((l) => l.label), ["Clarity で開く", "録画", "ヒートマップ"]);
+  assert.match(out.links[1].url, new RegExp(`/impressions\\?date=Last%203%20days&URL=${enc("https://example.com/posts/hello/")}$`));
+
+  // With a page request kept in memory, the URL Clarity recorded is used.
+  await plugin.routes["page-stats"].handler(makeCtx({ url: "/posts/hello", days: 1 }).ctx);
+  const kept = makeCtx({ collection: "posts", id: "1" });
+  const again = await plugin.routes["page-links"].handler(kept.ctx);
+  assert.equal(kept.calls.length, 0);
+  assert.match(again.links[0].url, new RegExp(`URL=${enc("https://example.com/posts/hello")}$`));
+
+  // Without a host, only the plain dashboard; without a project ID, nothing.
+  const bare = await createPlugin({ projectId: "proj" }, { env: {} }).routes["page-links"].handler(makeCtx({ url: "/posts/x" }, { settings: {} }).ctx);
+  assert.deepEqual(bare.links.map((l) => l.label), ["Clarity で開く"]);
+  assert.equal(bare.url, null);
+  const noId = await createPlugin({}, { env: {} }).routes["page-links"].handler(makeCtx({ url: "/posts/x" }).ctx);
+  assert.equal(noId.error, "NOT_CONFIGURED");
+  assert.equal((await plugin.routes["page-links"].handler(makeCtx({}).ctx)).error, "INVALID_INPUT");
+});
+
+test("the editor panel shows the links before anything is fetched", async () => {
+  const plugin = createPlugin({ projectId: "proj" }, { env: {} });
+  const ui = { entry: { collection: "posts", id: "1" } };
+  const e = makeCtx({ type: "page_load" }, { ui });
+  const panel = await plugin.routes["editor-panel"].handler(e.ctx);
+  assert.equal(e.calls.length, 0);
+  const labels = panel.blocks.flatMap((b) => b.elements ?? []).filter((x) => x.type === "link").map((x) => x.label);
+  assert.deepEqual(labels, ["Clarity で開く", "録画", "ヒートマップ"]);
+  // Without a token the links still show, under the settings banner.
+  const none = await plugin.routes["editor-panel"].handler(makeCtx({ type: "block_action", action_id: "fetch", value: 3 }, { ui, settings: {} }).ctx);
+  const json = JSON.stringify(none.blocks);
+  assert.match(json, /設定が必要です/);
+  assert.match(json, /ヒートマップ/);
+});
+
+test("cacheMinutes from the settings page wins over the option", async () => {
+  let now = 1_000_000;
+  const plugin = createPlugin({ cacheMinutes: 60 }, { env: {}, now: () => now });
+  const settings = { apiToken: "tok", cacheMinutes: 5 };
+  await plugin.routes["page-stats"].handler(makeCtx({ url: "/posts/hello" }, { settings }).ctx);
+  now += 6 * 60_000;
+  const stale = makeCtx({ url: "/posts/hello" }, { settings });
+  await plugin.routes["page-stats"].handler(stale.ctx);
+  assert.equal(stale.calls.length, 1);
 });

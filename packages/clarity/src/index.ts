@@ -20,19 +20,46 @@
  *   excessive scrolling, script errors and error clicks, and the pages, with a
  *   drill-down to one page.
  * - Dashboard widget: the site totals.
- * - Entry editor panel: the entry being edited (once published).
- * - MCP tools `clarity__Site_Stats` and `clarity__Page_Stats`.
+ * - Entry editor panel: links that open Clarity's dashboard, recordings and heatmaps
+ *   filtered to the entry (right away, without asking Clarity), and its numbers once
+ *   fetched.
+ * - MCP tools `clarity__Site_Stats`, `clarity__Page_Stats` and `clarity__Page_Links`
+ *   (links only, no request to Clarity).
+ *
+ * Every success carries the fields shared by the analytics plugins (period, path, url,
+ * metrics, links, cached, fetchedAt). previousPeriod and each metric's previous value
+ * are always null: the API can't be asked for the days before the last three.
  *
  * Every route needs EmDash's content:read_drafts permission (contributors and up).
  *
  * Configuration: the Data Export API token, from the settings page (a secret field,
  * which needs EMDASH_ENCRYPTION_KEY) or a Workers secret (CLARITY_API_TOKEN by
- * default); optionally the project ID (for "open in Clarity" links) and the host.
+ * default); optionally the project ID (for "open in Clarity" links), the host and how
+ * long answers are kept in memory (cacheMinutes, 0-60, default 60).
  */
 import { z } from "astro/zod";
 import { definePlugin } from "emdash";
 import type { PluginDescriptor, RouteContext } from "emdash";
+import {
+	type CommonFields,
+	type Failure,
+	type Link,
+	type Metric,
+	type Period,
+	commonOutputShape,
+	fail,
+	hashKey,
+	isRecord,
+	linksBlocks,
+	metric,
+	parseCacheMinutes,
+	parseTarget,
+	targetUrl,
+	text,
+} from "@mosugi/emdash-analytics-shared";
 import pkg from "../package.json" with { type: "json" };
+
+export { parseTarget };
 
 const PLUGIN_ID = "clarity";
 const PLUGIN_VERSION: string = pkg.version;
@@ -55,7 +82,7 @@ export interface ClarityOptions {
 	hostname?: string;
 	/** Workers secret (env var) holding the API token, used when the settings page has none. Default CLARITY_API_TOKEN. */
 	apiTokenEnv?: string;
-	/** Minutes an answer is kept in the Worker's memory and reused. Default 60; 0 asks Clarity every time. */
+	/** Minutes an answer is kept in the Worker's memory and reused, 0-60. Default 60; 0 asks Clarity every time. The settings page value wins when set. */
 	cacheMinutes?: number;
 	/** Collections that get the entry editor panel. Default: all. */
 	collections?: string[];
@@ -73,12 +100,6 @@ export function clarityPlugin(options: ClarityOptions = {}): PluginDescriptor<Cl
 
 // ---------------------------------------------------------------------------
 // Shapes
-
-interface Failure {
-	ok: false;
-	error: string;
-	message: string;
-}
 
 /** Clarity's "smart events". The API calls them DeadClickCount and so on. */
 export const FRICTIONS = [
@@ -123,13 +144,10 @@ export interface Breakdown {
 	count: number;
 }
 
-export interface SiteStats extends Metrics {
+export interface SiteStats extends Metrics, CommonFields {
 	ok: true;
 	days: number;
 	host: string | null;
-	/** When Clarity was asked (the period is the `days` × 24 hours before it). */
-	fetchedAt: string;
-	cached: boolean;
 	pages: PageRow[];
 	/** Other breakdowns Clarity returned without a dimension (devices, browsers…), when it did. */
 	breakdowns: Record<string, Breakdown[]>;
@@ -137,19 +155,26 @@ export interface SiteStats extends Metrics {
 	note: string;
 }
 
-export interface PageStats extends Metrics {
+export interface PageStats extends Metrics, CommonFields {
 	ok: true;
 	days: number;
 	host: string | null;
 	path: string;
 	/** Clarity's URLs that were counted for this page (query strings and trailing slashes vary). */
 	urls: string[];
-	fetchedAt: string;
-	cached: boolean;
 	/** The Clarity dashboard, recordings and heatmaps filtered to this page (when a project ID is set and the page's URL is known). */
 	dashboardUrl?: string;
 	recordingsUrl?: string;
 	heatmapsUrl?: string;
+	note: string;
+}
+
+/** Page_Links: links to Clarity's screens for one page, without asking Clarity. */
+export interface PageLinks {
+	ok: true;
+	path: string;
+	url: string | null;
+	links: Link[];
 	note: string;
 }
 
@@ -168,6 +193,12 @@ interface Config {
 	cacheMs: number;
 }
 
+/** What the links need: no token, since they don't ask Clarity. */
+interface LinkConfig {
+	projectId: string | null;
+	hostname: string | null;
+}
+
 interface Deps {
 	/** Stands in for the Workers env (tests). */
 	env?: Record<string, unknown>;
@@ -176,24 +207,15 @@ interface Deps {
 }
 
 const NOTE =
-	"Microsoft Clarity Data Export API: the last `days` × 24 hours before fetchedAt, at most 3 days. Clarity allows 10 requests per project per day; answers are reused from memory for a while. sessions excludes bots; percentages and scrollDepth are 0-100; engagement times are seconds as Clarity returns them.";
+	"Microsoft Clarity Data Export API: the last `days` × 24 hours before fetchedAt, at most 3 days; period gives the UTC dates that window touches. previousPeriod and every metric's previous value are null, because the API can't be asked for the days before (it covers only the last 1-3 days and allows 10 requests per project per day). Answers are reused from memory for a while. sessions excludes bots. In metrics, ratios are 0-1; the older top-level fields keep Clarity's 0-100 for percentages and scrollDepth. Engagement times are seconds as Clarity returns them.";
+
+const LINKS_NOTE =
+	"Links to Clarity's dashboard, recordings and heatmaps filtered to sessions that visited this page; Clarity is not asked. They use the parameters Clarity's own screens put in the address (undocumented), cover the last 3 days, and need a Clarity login. Without a project ID there are no links; without a known host only the plain dashboard is linked.";
 
 const SITE_NOTE = `${NOTE} The totals cover the whole Clarity project, whatever hostname is set; hostname only filters pages.`;
 
 const MERGED_NOTE =
 	" Clarity recorded this page under several URLs (see urls), so their rows are added up: a session that saw more than one of them counts once per URL, so sessions and users can be higher than the real figure, and the averages lean toward such sessions.";
-
-function fail(error: string, message: string): Failure {
-	return { ok: false, error, message };
-}
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-	return typeof value === "object" && value !== null && !Array.isArray(value);
-}
-
-function text(value: unknown): string | null {
-	return typeof value === "string" && value.trim() ? value.trim() : null;
-}
 
 // ---------------------------------------------------------------------------
 // Pure helpers (exported for tests)
@@ -249,7 +271,7 @@ function breakdownRow(info: Record<string, unknown>): Breakdown | null {
 
 /** Turn the API's JSON array into rows of metrics. */
 export function parseInsights(body: unknown, fetchedAt: number): Insights | Failure {
-	if (!Array.isArray(body)) return fail("CLARITY_ERROR", "Clarity returned an unexpected answer (not a list of metrics).");
+	if (!Array.isArray(body)) return fail("UPSTREAM_ERROR", "Clarity returned an unexpected answer (not a list of metrics).");
 	const rows = new Map<string, Metrics>();
 	const breakdowns: Record<string, Breakdown[]> = {};
 	const row = (key: string) => {
@@ -293,25 +315,6 @@ export function parseInsights(body: unknown, fetchedAt: number): Insights | Fail
 		}
 	}
 	return { fetchedAt, rows, breakdowns };
-}
-
-/** Split a URL or a site path into host and path. Query and fragment are dropped. */
-export function parseTarget(target: string, defaultHost: string | null = null): { host: string | null; path: string } | null {
-	const value = target.trim();
-	if (/^https?:\/\//i.test(value)) {
-		let url: URL;
-		try {
-			url = new URL(value);
-		} catch {
-			return null;
-		}
-		return { host: url.hostname.toLowerCase(), path: url.pathname || "/" };
-	}
-	if (value.startsWith("/")) {
-		const path = value.replace(/[?#].*$/, "") || "/";
-		return { host: defaultHost ? defaultHost.toLowerCase() : null, path };
-	}
-	return null;
 }
 
 function bare(path: string): string {
@@ -397,6 +400,54 @@ function filterUrl(urls: string[], target: { host: string | null; path: string }
 	return target.host ? `https://${target.host}${target.path}` : null;
 }
 
+/** Links to the project's screens, filtered to a page when its URL is known. */
+export function clarityLinks(projectId: string | null, page: string | null): Link[] {
+	const dashboard = dashboardUrl(projectId, page);
+	if (!dashboard) return [];
+	const links: Link[] = [{ label: "Clarity で開く", url: dashboard }];
+	if (page) {
+		links.push({ label: "録画", url: dashboardUrl(projectId, page, "impressions") ?? dashboard });
+		links.push({ label: "ヒートマップ", url: dashboardUrl(projectId, page, "heatmaps") ?? dashboard });
+	}
+	return links;
+}
+
+/** The UTC dates touched by the `days` × 24 hours before fetchedAt. Clarity counts hours, not calendar days. */
+export function clarityPeriod(fetchedAt: number, days: number): Period {
+	const date = (time: number) => new Date(time).toISOString().slice(0, 10);
+	return { start: date(fetchedAt - days * 86_400_000), end: date(fetchedAt), days, timeZone: "UTC" };
+}
+
+function ratio(percent: number | null): number | null {
+	return percent === null ? null : Math.round(percent * 100) / 10_000;
+}
+
+/** The numbers in the shared shape. Ratios become 0-1. No previous values: see NOTE. */
+export function metricList(m: Metrics): Metric[] {
+	return [
+		metric("sessions", "セッション", "count", m.sessions),
+		metric("users", "ユーザー", "count", m.users),
+		metric("pagesPerSession", "ページ/セッション", "count", m.pagesPerSession),
+		metric("scrollDepth", "スクロール深度", "ratio", ratio(m.scrollDepth)),
+		metric("activeTime", "エンゲージメント時間（アクティブ）", "seconds", m.activeTime),
+		metric("totalTime", "エンゲージメント時間（全体）", "seconds", m.totalTime),
+		...FRICTIONS.map((f) => metric(f.key, `${f.label}のあったセッション`, "ratio", ratio(m.frictions[f.key].sessionsPercentage))),
+	];
+}
+
+function commonFields(fetchedAt: number, days: number, cached: boolean, path: string | null, url: string | null, m: Metrics, links: Link[]): CommonFields {
+	return {
+		period: clarityPeriod(fetchedAt, days),
+		previousPeriod: null,
+		path,
+		url,
+		metrics: metricList(m),
+		links,
+		cached,
+		fetchedAt: new Date(fetchedAt).toISOString(),
+	};
+}
+
 // ---------------------------------------------------------------------------
 // Configuration, cache and fetching
 
@@ -406,6 +457,14 @@ async function setting(ctx: RouteContext, key: string): Promise<string | null> {
 	} catch {
 		// A secret without EMDASH_ENCRYPTION_KEY (or with the wrong key) fails closed.
 		return null;
+	}
+}
+
+async function rawSetting(ctx: RouteContext, key: string): Promise<unknown> {
+	try {
+		return await ctx.settings?.get<unknown>(key);
+	} catch {
+		return undefined;
 	}
 }
 
@@ -424,13 +483,20 @@ async function loadConfig(ctx: RouteContext, options: ClarityOptions, deps: Deps
 	if (!token) {
 		return fail("NOT_CONFIGURED", `Set the Data Export API token on the plugin's settings page (or the ${options.apiTokenEnv ?? DEFAULT_TOKEN_ENV} Workers secret).`);
 	}
-	const projectId = (await setting(ctx, "projectId")) ?? text(options.projectId);
-	const hostname = ((await setting(ctx, "hostname")) ?? text(options.hostname))?.toLowerCase() ?? null;
-	const minutes = options.cacheMinutes ?? DEFAULT_CACHE_MINUTES;
-	return { token, projectId, hostname, cacheMs: Math.max(minutes, 0) * 60_000 };
+	const minutes = parseCacheMinutes(await rawSetting(ctx, "cacheMinutes"), parseCacheMinutes(options.cacheMinutes, DEFAULT_CACHE_MINUTES));
+	return { token, ...(await loadLinkConfig(ctx, options)), cacheMs: minutes * 60_000 };
 }
 
-/** Answers kept in this isolate's memory only. Keyed by a hash of the token, so two sites or tokens never share one. */
+async function loadLinkConfig(ctx: RouteContext, options: ClarityOptions): Promise<LinkConfig> {
+	const projectId = (await setting(ctx, "projectId")) ?? text(options.projectId);
+	const hostname = ((await setting(ctx, "hostname")) ?? text(options.hostname))?.toLowerCase() ?? null;
+	return { projectId, hostname };
+}
+
+/**
+ * Answers kept in this isolate's memory only: never written to the database or KV, and gone when the
+ * isolate ends. Keyed by a hash of the token, so two sites or tokens never share one.
+ */
 const cache = new Map<string, Insights>();
 
 /** Forget every kept answer (tests). */
@@ -439,16 +505,10 @@ export function clearCache(): void {
 	inflight.clear();
 }
 
-function hash(value: string): string {
-	let h = 2166136261;
-	for (let i = 0; i < value.length; i++) h = Math.imul(h ^ value.charCodeAt(i), 16777619);
-	return (h >>> 0).toString(36);
-}
-
 type Dimension = "" | "URL";
 
 function cacheKey(config: Config, days: number, dimension: Dimension): string {
-	return `${hash(config.token)}|${days}|${dimension}`;
+	return hashKey([config.token, String(days), dimension]);
 }
 
 function cached(config: Config, days: number, dimension: Dimension, now: number): Insights | null {
@@ -458,10 +518,10 @@ function cached(config: Config, days: number, dimension: Dimension, now: number)
 
 function errorFor(status: number): Failure {
 	if (status === 429) return fail("RATE_LIMITED", "Clarity's daily limit (10 requests per project) is used up. Try again tomorrow (UTC).");
-	if (status === 401) return fail("CLARITY_ERROR", "Clarity: the API token is missing, invalid or expired (HTTP 401). Generate a new one under Settings → Data Export.");
-	if (status === 403) return fail("CLARITY_ERROR", "Clarity: the token isn't allowed for this project (HTTP 403).");
-	if (status === 400) return fail("CLARITY_ERROR", "Clarity rejected the request (HTTP 400).");
-	return fail("CLARITY_ERROR", `Clarity: HTTP ${status}.`);
+	if (status === 401) return fail("AUTH_ERROR", "Clarity: the API token is missing, invalid or expired (HTTP 401). Generate a new one under Settings → Data Export.");
+	if (status === 403) return fail("AUTH_ERROR", "Clarity: the token isn't allowed for this project (HTTP 403).");
+	if (status === 400) return fail("UPSTREAM_ERROR", "Clarity rejected the request (HTTP 400).");
+	return fail("UPSTREAM_ERROR", `Clarity: HTTP ${status}.`);
 }
 
 type Fetched = { insights: Insights; cached: boolean } | Failure;
@@ -501,7 +561,7 @@ async function fetchInsights(ctx: RouteContext, config: Config, days: number, di
 			headers: { authorization: `Bearer ${config.token}`, "content-type": "application/json" },
 		});
 	} catch (error) {
-		return fail("CLARITY_UNREACHABLE", `Could not reach Clarity: ${error instanceof Error ? error.message : String(error)}`);
+		return fail("UNREACHABLE", `Could not reach Clarity: ${error instanceof Error ? error.message : String(error)}`);
 	}
 	if (!response.ok) return errorFor(response.status);
 	const body: unknown = await response.json().catch(() => null);
@@ -511,7 +571,7 @@ async function fetchInsights(ctx: RouteContext, config: Config, days: number, di
 	return { insights: parsed, cached: false };
 }
 
-const NOT_FETCHED = "NOT_FETCHED";
+const NOT_FETCHED = "NOT_FETCHED" as const;
 
 async function siteStats(
 	ctx: RouteContext,
@@ -535,13 +595,13 @@ async function siteStats(
 			fromCache &&= byUrl.cached;
 		}
 	}
+	const metrics = totals.insights.rows.get("") ?? emptyMetrics();
 	return {
 		ok: true,
 		days: input.days,
 		host: config.hostname,
-		fetchedAt: new Date(totals.insights.fetchedAt).toISOString(),
-		cached: fromCache,
-		...(totals.insights.rows.get("") ?? emptyMetrics()),
+		...metrics,
+		...commonFields(totals.insights.fetchedAt, input.days, fromCache, null, null, metrics, clarityLinks(config.projectId, null)),
 		pages,
 		breakdowns: totals.insights.breakdowns,
 		...(config.projectId ? { dashboardUrl: dashboardUrl(config.projectId) } : {}),
@@ -552,16 +612,16 @@ async function siteStats(
 /** Resolve a URL, a path, or an entry to host and path. */
 async function resolveTarget(
 	ctx: RouteContext,
-	config: Config,
+	config: LinkConfig,
 	input: { url?: string; collection?: string; id?: string },
 ): Promise<{ host: string | null; path: string } | Failure> {
 	if (input.url) {
-		return parseTarget(input.url, config.hostname) ?? fail("INVALID_URL", "Give a full URL (https://…) or a path starting with /.");
+		return parseTarget(input.url, config.hostname) ?? fail("INVALID_INPUT", "Give a full URL (https://…) or a path starting with /.");
 	}
 	if (input.collection && input.id) {
 		const url = await ctx.content?.getPublicUrl?.(input.collection, input.id);
 		if (!url) return fail("NO_PUBLIC_URL", "This entry has no public URL (not published, or its collection has no public route).");
-		return parseTarget(url, config.hostname) ?? fail("INVALID_URL", `Unexpected public URL: ${url}`);
+		return parseTarget(url, config.hostname) ?? fail("INVALID_INPUT", `Unexpected public URL: ${url}`);
 	}
 	return fail("INVALID_INPUT", "Give url (a URL or a path), or collection and id.");
 }
@@ -590,17 +650,51 @@ async function pageStats(
 					: {}),
 			}
 		: {};
+	const metrics = matches.length ? mergeRows(matches.map(([, m]) => m)) : emptyMetrics();
 	return {
 		ok: true,
 		days: input.days,
 		host: target.host,
-		path: target.path,
 		urls,
-		fetchedAt: new Date(byUrl.insights.fetchedAt).toISOString(),
-		cached: byUrl.cached,
-		...(matches.length ? mergeRows(matches.map(([, m]) => m)) : emptyMetrics()),
+		...metrics,
+		...commonFields(byUrl.insights.fetchedAt, input.days, byUrl.cached, target.path, targetUrl(target), metrics, clarityLinks(config.projectId, page)),
+		path: target.path,
 		...links,
 		note: matches.length > 1 ? NOTE + MERGED_NOTE : NOTE,
+	};
+}
+
+/**
+ * Links to Clarity's screens for one page, without spending a request. When a page request of any
+ * period is kept in memory, the URL Clarity recorded is used for the filter, else the page's own URL.
+ */
+async function pageLinks(
+	ctx: RouteContext,
+	options: ClarityOptions,
+	deps: Deps,
+	input: { url?: string; collection?: string; id?: string },
+): Promise<PageLinks | Failure> {
+	const linkConfig = await loadLinkConfig(ctx, options);
+	if (!linkConfig.projectId) return fail("NOT_CONFIGURED", "Set the Clarity project ID on the plugin's settings page to get links.");
+	const target = await resolveTarget(ctx, linkConfig, input);
+	if ("ok" in target) return target;
+	let urls: string[] = [];
+	const config = await loadConfig(ctx, options, deps);
+	if (!("ok" in config)) {
+		for (const days of [...PERIODS].reverse()) {
+			const kept = await insights(ctx, config, deps, days, "URL", true);
+			if (kept && !("ok" in kept)) {
+				urls = [...kept.insights.rows.keys()].filter((url) => url && sameUrl(url, target));
+				break;
+			}
+		}
+	}
+	return {
+		ok: true,
+		path: target.path,
+		url: targetUrl(target),
+		links: clarityLinks(linkConfig.projectId, filterUrl(urls, target)),
+		note: LINKS_NOTE,
 	};
 }
 
@@ -617,21 +711,6 @@ function failureBlocks(failure: Failure): Blocks {
 	return [
 		{ type: "banner", variant: "error", title, description: failure.message },
 		...(settings ? [{ type: "actions", elements: [{ type: "link", label: "設定を開く", target: { kind: "plugin-settings" } }] }] : []),
-	];
-}
-
-function dashboardLink(stats: { dashboardUrl?: string; recordingsUrl?: string; heatmapsUrl?: string }): Blocks {
-	if (!stats.dashboardUrl) return [];
-	const link = (label: string, url: string) => ({ type: "link", label, target: { kind: "external", url } });
-	return [
-		{
-			type: "actions",
-			elements: [
-				link("Clarity で開く", stats.dashboardUrl),
-				...(stats.recordingsUrl ? [link("録画", stats.recordingsUrl)] : []),
-				...(stats.heatmapsUrl ? [link("ヒートマップ", stats.heatmapsUrl)] : []),
-			],
-		},
 	];
 }
 
@@ -688,7 +767,10 @@ function frictionBlock(m: Metrics): Record<string, unknown> {
 function fetchedNote(stats: { fetchedAt: string; days: number }, where: string): Record<string, unknown> {
 	const at = new Date(stats.fetchedAt);
 	const jst = new Date(at.getTime() + 9 * 3_600_000).toISOString().slice(5, 16).replace("T", " ");
-	return { type: "context", text: `${where}。${jst}（日本時間）に取得した、その前${stats.days * 24}時間の数字です。${LIMIT_NOTE}` };
+	return {
+		type: "context",
+		text: `${where}。${jst}（日本時間）に取得した、その前${stats.days * 24}時間の数字です。前の期間との比較は、API が直前の期間を返さないため出していません。${LIMIT_NOTE}`,
+	};
 }
 
 function pageLabel(url: string, host: string | null): string {
@@ -765,7 +847,7 @@ export function siteBlocks(stats: SiteStats | Failure, compact = false): Blocks 
 		pagesTable(stats, false),
 		...breakdownBlocks(stats.breakdowns),
 		fetchedNote(stats, where),
-		...dashboardLink(stats),
+		...linksBlocks(stats.links),
 	];
 }
 
@@ -782,7 +864,7 @@ export function pageBlocks(stats: PageStats | Failure, compact = false): Blocks 
 					},
 				]
 			: [];
-	return [...none, totalsBlock(stats, stats.days, compact), frictionBlock(stats), ...merged, fetchedNote(stats, where), ...dashboardLink(stats)];
+	return [...none, totalsBlock(stats, stats.days, compact), frictionBlock(stats), ...merged, fetchedNote(stats, where), ...linksBlocks(stats.links)];
 }
 
 function periodButtons(actionId: string, days: number): Record<string, unknown> {
@@ -869,10 +951,21 @@ async function editorPanel(ctx: RouteContext, options: ClarityOptions, deps: Dep
 	const url = await ctx.content?.getPublicUrl?.(entry.collection, entry.id);
 	if (!url) return { blocks: [{ type: "context", text: "公開すると Clarity の数字を表示します。" }] };
 	const stats = await pageStats(ctx, options, deps, { url, days, cacheOnly: !pressed });
-	if (!stats.ok && stats.error === NOT_FETCHED) {
-		return { blocks: [periodButtons("period", days), { type: "context", text: "まだ取得していません（1日10回まで。全ページ分を1回で取ります）。" }, fetchButton("fetch", days, 1)] };
+	if (stats.ok) return { blocks: [periodButtons("period", days), ...pageBlocks(stats, true)] };
+	// The links cost no request, so they show before anything is fetched (and when fetching fails).
+	const links = await pageLinks(ctx, options, deps, { url });
+	const linkBlocks = links.ok ? linksBlocks(links.links) : [];
+	if (stats.error === NOT_FETCHED) {
+		return {
+			blocks: [
+				periodButtons("period", days),
+				{ type: "context", text: "まだ取得していません（1日10回まで。全ページ分を1回で取ります）。" },
+				fetchButton("fetch", days, 1),
+				...linkBlocks,
+			],
+		};
 	}
-	return { blocks: [periodButtons("period", days), ...pageBlocks(stats, true)] };
+	return { blocks: [periodButtons("period", days), ...failureBlocks(stats), ...linkBlocks] };
 }
 
 // ---------------------------------------------------------------------------
@@ -886,6 +979,16 @@ const pageStatsInput = z
 		collection: z.string().min(1).optional().describe("With id: an entry; its public URL is used."),
 		id: z.string().min(1).optional(),
 		days: daysInput,
+	})
+	.refine((v) => v.url !== undefined || (v.collection !== undefined && v.id !== undefined), {
+		message: "Give url, or collection and id.",
+	});
+
+const pageLinksInput = z
+	.object({
+		url: z.string().min(1).optional().describe("Full URL (https://example.com/posts/hello) or site path (/posts/hello)."),
+		collection: z.string().min(1).optional().describe("With id: an entry; its public URL is used."),
+		id: z.string().min(1).optional(),
 	})
 	.refine((v) => v.url !== undefined || (v.collection !== undefined && v.id !== undefined), {
 		message: "Give url, or collection and id.",
@@ -908,13 +1011,9 @@ const metricsShape = {
 	frictions: z.object(Object.fromEntries(FRICTIONS.map((f) => [f.key, friction]))).optional(),
 };
 const common = {
-	ok: z.boolean(),
-	error: z.string().optional(),
-	message: z.string().optional(),
+	...commonOutputShape,
 	days: z.number().optional(),
 	host: z.string().nullable().optional(),
-	fetchedAt: z.string().optional(),
-	cached: z.boolean().optional(),
 	dashboardUrl: z.string().optional(),
 	note: z.string().optional(),
 	...metricsShape,
@@ -926,9 +1025,18 @@ const siteStatsOutput = z.object({
 	breakdowns: z.record(z.string(), z.array(z.object({ name: z.string(), count: z.number() }))).optional(),
 });
 
+const pageLinksOutput = z.object({
+	ok: commonOutputShape.ok,
+	error: commonOutputShape.error,
+	message: commonOutputShape.message,
+	path: commonOutputShape.path,
+	url: commonOutputShape.url,
+	links: commonOutputShape.links,
+	note: z.string().optional(),
+});
+
 const pageStatsOutput = z.object({
 	...common,
-	path: z.string().optional(),
 	urls: z.array(z.string()).optional(),
 	recordingsUrl: z.string().optional(),
 	heatmapsUrl: z.string().optional(),
@@ -956,6 +1064,14 @@ export function createPlugin(options: ClarityOptions = {}, deps: Deps = {}) {
 					description: "「Clarity で開く」リンク用。Clarity でプロジェクトを開いたときのアドレスの /projects/view/ の後ろの値",
 				},
 				hostname: { type: "string", label: "ホスト名（任意）", description: "ページ一覧に出すホスト（例: example.com）。パスだけを渡したときにも使う。空なら全ホスト。合計の数字は常に Clarity プロジェクト全体" },
+				cacheMinutes: {
+					type: "number",
+					label: "キャッシュする時間（分）",
+					description: "1日10回の制限対策に、取得した数値をメモリ上に置いておく時間。0〜60 分。0 で毎回取得する。データベースなどには保存しない",
+					default: DEFAULT_CACHE_MINUTES,
+					min: 0,
+					max: 60,
+				},
 			},
 			pages: [{ path: "/", label: "Clarity", icon: "chart-line" }],
 			widgets: [{ id: WIDGET_ID, title: "Clarity（直近3日）", size: "half" }],
@@ -994,12 +1110,22 @@ export function createPlugin(options: ClarityOptions = {}, deps: Deps = {}) {
 					return pageStats(ctx, options, deps, parsed.data);
 				},
 			},
+			"page-links": {
+				methods: ["POST"],
+				request: { body: "json" },
+				permission: "content:read_drafts",
+				handler: async (ctx): Promise<PageLinks | Failure> => {
+					const parsed = pageLinksInput.safeParse(ctx.input);
+					if (!parsed.success) return fail("INVALID_INPUT", parsed.error.issues[0]?.message ?? "Invalid input");
+					return pageLinks(ctx, options, deps, parsed.data);
+				},
+			},
 		},
 		mcp: {
 			tools: {
 				Site_Stats: {
 					description:
-						"Microsoft Clarity for the whole site over the last 1-3 days (Clarity's Data Export API offers no more): sessions (bots excluded), bot sessions, distinct users, pages per session, average scroll depth (0-100), engagement time (totalTime and activeTime in seconds, as Clarity returns them), the share of sessions (0-100) and count of rage clicks, dead clicks, quick backs, excessive scrolling, script errors and error clicks, and the top pages by sessions with the same numbers each. The totals cover the whole Clarity project; the hostname setting only filters the page list. Clarity allows 10 requests per project per day; this tool uses 2 (1 with top 0), and answers are reused from memory for a while (cached: true, fetchedAt says when Clarity was asked). Nothing is stored. Use Page_Stats for one page; it shares the page request. dashboardUrl opens the project's Clarity dashboard (heatmaps and recordings are there; it needs a Clarity login).",
+						"Microsoft Clarity for the whole site over the last 1-3 days (Clarity's Data Export API offers no more): sessions (bots excluded), bot sessions, distinct users, pages per session, average scroll depth (0-100), engagement time (totalTime and activeTime in seconds, as Clarity returns them), the share of sessions (0-100) and count of rage clicks, dead clicks, quick backs, excessive scrolling, script errors and error clicks, and the top pages by sessions with the same numbers each. The totals cover the whole Clarity project; the hostname setting only filters the page list. Clarity allows 10 requests per project per day; this tool uses 2 (1 with top 0), and answers are reused from memory for a while (cached: true, fetchedAt says when Clarity was asked). Nothing is stored. Use Page_Stats for one page; it shares the page request. dashboardUrl opens the project's Clarity dashboard (heatmaps and recordings are there; it needs a Clarity login). Also returns the fields shared by the analytics plugins: period (the UTC dates the window touches), path, url, metrics (name, label, unit, value; ratios 0-1), links, cached and fetchedAt; previousPeriod and every previous value are null because Clarity can't be asked for the days before.",
 					route: "site-stats",
 					input: siteStatsInput,
 					output: siteStatsOutput,
@@ -1007,10 +1133,18 @@ export function createPlugin(options: ClarityOptions = {}, deps: Deps = {}) {
 				},
 				Page_Stats: {
 					description:
-						"Microsoft Clarity for one page of this site over the last 1-3 days: sessions (bots excluded), users, pages per session, average scroll depth (0-100), engagement time in seconds, and the share of sessions (0-100) and count of rage clicks, dead clicks, quick backs, excessive scrolling, script errors and error clicks. Give url (a full URL or a path such as /posts/hello) or collection and id of an entry (its public URL is used). Clarity's URLs for the page are matched ignoring query strings and a trailing slash, and added up; urls lists them (empty when Clarity has no record). When there is more than one, a session that saw several of them counts once per URL, so sessions and users are an upper bound. One request returns every page, so this costs at most 1 of Clarity's 10 daily requests per period, and answers are reused from memory for a while. Nothing is stored. dashboardUrl, recordingsUrl and heatmapsUrl open Clarity's dashboard, recordings and heatmaps filtered to sessions that visited this page (they need a Clarity login).",
+						"Microsoft Clarity for one page of this site over the last 1-3 days: sessions (bots excluded), users, pages per session, average scroll depth (0-100), engagement time in seconds, and the share of sessions (0-100) and count of rage clicks, dead clicks, quick backs, excessive scrolling, script errors and error clicks. Give url (a full URL or a path such as /posts/hello) or collection and id of an entry (its public URL is used). Clarity's URLs for the page are matched ignoring query strings and a trailing slash, and added up; urls lists them (empty when Clarity has no record). When there is more than one, a session that saw several of them counts once per URL, so sessions and users are an upper bound. One request returns every page, so this costs at most 1 of Clarity's 10 daily requests per period, and answers are reused from memory for a while. Nothing is stored. dashboardUrl, recordingsUrl and heatmapsUrl open Clarity's dashboard, recordings and heatmaps filtered to sessions that visited this page (they need a Clarity login). Also returns the fields shared by the analytics plugins: period (the UTC dates the window touches), path, url, metrics (name, label, unit, value; ratios 0-1), links, cached and fetchedAt; previousPeriod and every previous value are null because Clarity can't be asked for the days before. Use Page_Links for the links alone, without a request.",
 					route: "page-stats",
 					input: pageStatsInput,
 					output: pageStatsOutput,
+					destructive: false,
+				},
+				Page_Links: {
+					description:
+						"Links that open Microsoft Clarity's dashboard, recordings and heatmaps filtered to sessions that visited one page of this site, without asking Clarity (none of the 10 daily requests is used, nothing is stored). Give url (a full URL or a path such as /posts/hello) or collection and id of an entry (its public URL is used). Clarity's own data (heatmaps, recordings) is not fetched; open the links in a browser signed in to Clarity. Needs the project ID setting. The links use parameters Clarity's own screens put in the address, which Clarity doesn't document, and cover the last 3 days.",
+					route: "page-links",
+					input: pageLinksInput,
+					output: pageLinksOutput,
 					destructive: false,
 				},
 			},
