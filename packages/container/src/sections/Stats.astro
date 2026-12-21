@@ -1,0 +1,34 @@
+---
+/** stats: each heading is a number, the text below it its label; in a row. */
+import Blocks from "../lib/Blocks.astro";
+import { type PTNode, splitByHeading } from "../lib/group";
+
+const { blocks, pt } = Astro.props as { blocks: PTNode[]; pt?: Record<string, unknown> };
+const { intro, groups } = splitByHeading(blocks);
+const columns = Math.min(Math.max(groups.length, 1), 4);
+---
+
+<div class="stats" style={`--stats-columns:${columns}`}>
+	{intro.length > 0 && <div class="part-intro"><Blocks value={intro} pt={pt} /></div>}
+	{
+		groups.length > 0 && (
+			<ul class="stats__list part-plain-list">
+				{groups.map((g) => (
+					<li class="stats__item part-card">
+						<Blocks value={[g.heading, ...g.body]} pt={pt} />
+					</li>
+				))}
+			</ul>
+		)
+	}
+</div>
+
+<style>
+	.stats__list { display: grid; grid-template-columns: repeat(var(--stats-columns), minmax(0, 1fr)); gap: var(--part-gap); }
+	.stats__item { display: flex; flex-direction: column; gap: var(--spacing-1, 0.25rem); }
+	.stats__item > :global(*) { margin: 0; }
+	/* the label (text) sits above the value (heading), as in a stat card */
+	.stats__item > :global(:not(h2, h3, h4, h5, h6)) { order: -1; font-size: var(--part-text-size); line-height: var(--part-text-leading); color: var(--part-muted); }
+	.stats__item > :global(:is(h2, h3, h4, h5, h6)) { font-size: var(--part-value-size); font-weight: var(--font-weight-heading, 700); line-height: var(--part-title-leading); letter-spacing: var(--part-title-tracking); font-feature-settings: "palt" 1, "kern" 1; color: var(--part-fg); }
+	@media (max-width: 640px) { .stats__list { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+</style>
