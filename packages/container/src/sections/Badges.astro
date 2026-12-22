@@ -1,0 +1,41 @@
+---
+/**
+ * badges: each bullet item becomes a small pill (skills, tags, services).
+ * Other blocks in the range show above the pills.
+ */
+import Blocks from "../lib/Blocks.astro";
+import type { PTNode } from "../lib/group";
+
+const { blocks, pt } = Astro.props as { blocks: PTNode[]; pt?: Record<string, unknown> };
+const text = (b: PTNode) =>
+	((b.children as Array<{ text?: string }> | undefined) ?? []).map((c) => c.text ?? "").join("");
+const items = blocks.filter((b) => b.listItem);
+const rest = blocks.filter((b) => !b.listItem);
+---
+
+<div class="badges">
+	{rest.length > 0 && <div class="part-intro"><Blocks value={rest} pt={pt} /></div>}
+	{
+		items.length > 0 && (
+			<ul class="badges__list part-plain-list">
+				{items.map((b) => (
+					<li class="badges__item part-short">{text(b)}</li>
+				))}
+			</ul>
+		)
+	}
+</div>
+
+<style>
+	.badges__list { display: flex; flex-wrap: wrap; gap: var(--spacing-2, 0.5rem); }
+	.badges__list > .badges__item {
+		padding: 0 var(--spacing-3, 0.75rem);
+		border: 1px solid transparent;
+		border-radius: calc(var(--part-radius-sm) - 2px);
+		background: var(--part-muted-bg);
+		color: var(--part-fg);
+		font-size: var(--part-label-size);
+		font-weight: var(--part-title-weight);
+		line-height: 2;
+	}
+</style>

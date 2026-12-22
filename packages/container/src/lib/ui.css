@@ -1,0 +1,76 @@
+/*
+ * Shared look of the parts: shadcn/ui's components, drawn with the site's
+ * design. Every value below points at a common design token with a
+ * fallback, so the parts follow the site's type scale, spacing, colours and
+ * dark mode. Override any --part-* property on .part-ui to change it.
+ * Part files use these properties and classes rather than literal values.
+ * Every part renders inside `.part-ui` (lib/Region.astro).
+ */
+.part-ui {
+	/* colour */
+	--part-fg: var(--color-text, #31302e);
+	--part-muted: var(--color-text-secondary, #6f6e69);
+	--part-bg: var(--color-surface, #fff);
+	--part-muted-bg: var(--color-fill-strong, #f7f7f5);
+	--part-border: var(--color-border, #ececea);
+	--part-danger: var(--color-emphasis, #c4453f);
+	/* shape: the site's cards and buttons */
+	--part-radius: var(--radius-xl, 12px);
+	--part-radius-sm: var(--radius, 8px);
+	--part-shadow: var(--shadow-card, 0 0 0 1px #ececea, 0 1px 3px rgb(49 48 46 / 0.04));
+	/* space */
+	--part-gap: var(--spacing-4, 1rem);
+	--part-pad: var(--spacing-5, 1.25rem);
+	/* type: the site's scale */
+	--part-title-size: var(--font-size-lg, 1rem);
+	--part-lead-size: var(--font-size-2xl, 1.125rem);
+	--part-text-size: var(--font-size-sm, 0.8125rem);
+	--part-label-size: var(--font-size-xs, 0.75rem);
+	--part-value-size: var(--font-size-display, 1.5rem);
+	--part-title-weight: 600;
+	--part-title-leading: var(--leading-tight, 1.6);
+	--part-text-leading: 1.7;
+	--part-title-tracking: var(--tracking-tight, 0.08em);
+}
+
+/* Card: shadcn's Card (shadow ring, no border). */
+.part-ui .part-card {
+	padding: var(--part-pad);
+	border-radius: var(--part-radius);
+	background: var(--part-bg);
+	box-shadow: var(--part-shadow);
+	color: var(--part-fg);
+}
+
+/* Short text (titles, labels, tabs, badges) gets palt, as on the site. */
+.part-ui .part-short,
+.part-ui .part-stack > :is(h2, h3, h4, h5, h6) {
+	font-feature-settings: "palt" 1, "kern" 1;
+}
+
+/* A stack of blocks: titles and secondary text in the site's scale. */
+.part-ui .part-stack > * { margin-block: 0; }
+.part-ui .part-stack > * + * { margin-block-start: var(--spacing-2, 0.5rem); }
+.part-ui .part-stack > :is(h2, h3, h4, h5, h6) {
+	font-size: var(--part-title-size);
+	font-weight: var(--part-title-weight);
+	line-height: var(--part-title-leading);
+	letter-spacing: var(--part-title-tracking);
+	color: var(--part-fg);
+}
+.part-ui .part-stack > :is(h2, h3, h4, h5, h6) + * { margin-block-start: var(--spacing-1, 0.25rem); }
+.part-ui .part-stack > :is(p, ul, ol) {
+	font-size: var(--part-text-size);
+	line-height: var(--part-text-leading);
+	color: var(--part-muted);
+}
+
+/* Intro text above a part's items. */
+.part-ui .part-intro { margin-block-end: var(--part-gap); }
+.part-ui .part-intro > * { margin-block: 0; }
+.part-ui .part-intro > * + * { margin-block-start: var(--spacing-3, 0.75rem); }
+
+/* Lists inside parts are plain (the site's body text styles bullets itself). */
+.part-ui .part-plain-list { margin: 0; padding: 0; list-style: none; }
+.part-ui .part-plain-list > li { margin: 0; }
+.part-ui .part-plain-list > li::before { content: none; }

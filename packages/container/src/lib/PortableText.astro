@@ -1,0 +1,48 @@
+---
+/**
+ * Stands in for `PortableText` from "emdash/ui" on the site (see
+ * integration.ts). On public pages it renders ordinary runs with EmDash's
+ * PortableText and each 「枠」 range with its section. In edit mode it is
+ * EmDash's PortableText unchanged, plus readable labels for the markers.
+ */
+import type { ComponentProps } from "astro/types";
+import { getEditMeta } from "emdash";
+import { PortableText as EmDashPortableText } from "emdash/ui";
+import { editLabelsCss } from "./edit-labels";
+import { hasMarkers, segment } from "./group";
+import { REGION_START, SECTION_FIELD } from "./names";
+import Region from "./Region.astro";
+
+type Props = ComponentProps<typeof EmDashPortableText>;
+
+const props = Astro.props;
+const { value, ...pt } = props;
+const editing = Boolean(getEditMeta(value));
+const segments = !editing && hasMarkers(value) ? segment(value as never) : null;
+
+// Edit mode: label each start marker with its part, in body order.
+const scope = editing ? Math.random().toString(36).slice(2, 10) : "";
+const editCss = editing
+	? editLabelsCss(
+			scope,
+			((Array.isArray(value) ? value : []) as Array<Record<string, unknown>>)
+				.filter((n) => n?._type === REGION_START)
+				.map((n) => n[SECTION_FIELD]),
+		)
+	: "";
+---
+
+{
+	editing ? (
+		<div data-parts-edit={scope} style="display:contents">
+			<style is:inline set:html={editCss} />
+			<EmDashPortableText {...props} />
+		</div>
+	) : segments ? (
+		segments.map((s) =>
+			s.kind === "blocks" ? <EmDashPortableText {...props} value={s.blocks} /> : <Region region={s} pt={pt} />,
+		)
+	) : (
+		<EmDashPortableText {...props} />
+	)
+}

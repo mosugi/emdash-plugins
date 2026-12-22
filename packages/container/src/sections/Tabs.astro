@@ -1,0 +1,68 @@
+---
+/**
+ * tabs: one tab per heading; the text below it is the tab's panel.
+ * CSS only (radio inputs), so it works without JavaScript. With CSS off,
+ * every panel shows in order under its heading.
+ */
+import Blocks from "../lib/Blocks.astro";
+import { type PTNode, splitByHeading } from "../lib/group";
+
+const { blocks, pt } = Astro.props as { blocks: PTNode[]; pt?: Record<string, unknown> };
+const { intro, groups } = splitByHeading(blocks);
+const name = `tabs-${Math.random().toString(36).slice(2, 10)}`;
+const text = (b: PTNode) =>
+	((b.children as Array<{ text?: string }> | undefined) ?? []).map((c) => c.text ?? "").join("");
+---
+
+<div class="tabs" style={`--tabs-count:${groups.length}`}>
+	{intro.length > 0 && <div class="part-intro"><Blocks value={intro} pt={pt} /></div>}
+	{
+		groups.length > 0 && (
+			<div class="tabs__box">
+				{groups.map((g, i) => (
+					<>
+						<input class="tabs__input" type="radio" name={name} id={`${name}-${i}`} checked={i === 0} />
+						<label class="tabs__tab part-short" for={`${name}-${i}`} style={`order:${i}`}>
+							{text(g.heading)}
+						</label>
+						<div class="tabs__panel part-stack">
+							<Blocks value={g.body} pt={pt} />
+						</div>
+					</>
+				))}
+			</div>
+		)
+	}
+</div>
+
+<style>
+	.tabs__box { display: flex; flex-wrap: wrap; align-items: center; }
+	.tabs__input { position: absolute; opacity: 0; pointer-events: none; }
+	.tabs__tab {
+		order: 0;
+		padding: var(--spacing-1, 0.25rem) var(--spacing-3, 0.75rem);
+		border-radius: calc(var(--part-radius-sm) - 2px);
+		background: var(--part-muted-bg);
+		font-size: var(--part-text-size);
+		font-weight: var(--part-title-weight);
+		color: var(--part-muted);
+		cursor: pointer;
+		box-shadow: 0 0 0 var(--spacing-1, 0.25rem) var(--part-muted-bg);
+		margin-block: var(--spacing-1, 0.25rem);
+		margin-inline-end: 0;
+	}
+	.tabs__tab:first-of-type { margin-inline-start: var(--spacing-1, 0.25rem); border-start-start-radius: calc(var(--part-radius-sm) - 2px); }
+	.tabs__input:checked + .tabs__tab { background: var(--part-bg); color: var(--part-fg); box-shadow: 0 0 0 var(--spacing-1, 0.25rem) var(--part-muted-bg), var(--part-shadow); }
+	.tabs__input:focus-visible + .tabs__tab { outline: 2px solid var(--color-focus); outline-offset: 2px; }
+	.tabs__panel {
+		order: 999;
+		display: none;
+		flex-basis: 100%;
+		margin-block-start: var(--spacing-3, 0.75rem);
+		padding: var(--part-pad);
+		border-radius: var(--part-radius);
+		background: var(--part-bg);
+		box-shadow: var(--part-shadow);
+	}
+	.tabs__input:checked + .tabs__tab + .tabs__panel { display: block; }
+</style>

@@ -1,0 +1,16 @@
+---
+/**
+ * Renders blocks inside a section with EmDash's PortableText, carrying the
+ * page's own PortableText props (components, listNestingMode, ...). Sections
+ * use this instead of calling PortableText themselves.
+ */
+import type { ComponentProps } from "astro/types";
+import { PortableText } from "emdash/ui";
+import type { PTNode } from "./group";
+
+type PTProps = Omit<ComponentProps<typeof PortableText>, "value">;
+
+const { value, pt } = Astro.props as { value: PTNode[]; pt?: PTProps };
+---
+
+{value.length > 0 && <PortableText {...pt} value={value as never} />}

@@ -1,0 +1,21 @@
+---
+/** Renders a 「枠」 range with its section's component, inside `.part-ui`. */
+import { findSection } from "../sections";
+import type { Segment } from "./group";
+import "./ui.css";
+
+// Components are found by file name, so the catalog (sections/index.ts) stays
+// free of .astro imports.
+const components = import.meta.glob<{ default: (props: Record<string, unknown>) => unknown }>("../sections/*.astro", {
+	eager: true,
+});
+
+const { region, pt } = Astro.props as { region: Extract<Segment, { kind: "region" }>; pt?: Record<string, unknown> };
+const section = findSection(region.layout);
+const Section = (components[`../sections/${section.component}.astro`] ??
+	components[`../sections/${findSection("note").component}.astro`])!.default as any;
+---
+
+<div class="part-ui" data-part={section.id}>
+	<Section blocks={region.blocks} pt={pt} {...section.props} />
+</div>

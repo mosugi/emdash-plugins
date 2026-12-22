@@ -1,0 +1,62 @@
+---
+/** steps: one numbered step per heading, joined by a thin line. */
+import Blocks from "../lib/Blocks.astro";
+import { type PTNode, splitByHeading } from "../lib/group";
+
+const { blocks, pt } = Astro.props as { blocks: PTNode[]; pt?: Record<string, unknown> };
+const { intro, groups } = splitByHeading(blocks);
+---
+
+<div class="steps">
+	{intro.length > 0 && <div class="part-intro"><Blocks value={intro} pt={pt} /></div>}
+	{
+		groups.length > 0 && (
+			<ol class="steps__list part-plain-list">
+				{groups.map((g) => (
+					<li class="steps__step part-stack">
+						<Blocks value={[g.heading, ...g.body]} pt={pt} />
+					</li>
+				))}
+			</ol>
+		)
+	}
+</div>
+
+<style>
+	.steps__list { --step-size: var(--spacing-8, 2rem); counter-reset: step; }
+	.steps__list > .steps__step {
+		position: relative;
+		padding-inline-start: calc(var(--step-size) + var(--part-gap));
+		padding-block-end: var(--spacing-6, 1.5rem);
+		counter-increment: step;
+	}
+	.steps__list > .steps__step:last-child { padding-block-end: 0; }
+	/* number */
+	.steps__list > .steps__step::before {
+		content: counter(step);
+		position: absolute;
+		inset-inline-start: 0;
+		inset-block-start: 0;
+		width: var(--step-size);
+		height: var(--step-size);
+		border: 1px solid var(--part-border);
+		border-radius: 50%;
+		background: var(--part-muted-bg);
+		color: var(--part-fg);
+		font-size: var(--part-label-size);
+		font-weight: var(--part-title-weight);
+		line-height: calc(var(--step-size) - 2px);
+		letter-spacing: 0;
+		text-align: center;
+	}
+	/* connector */
+	.steps__step:not(:last-child)::after {
+		content: "";
+		position: absolute;
+		inset-inline-start: calc(var(--step-size) / 2 - 0.5px);
+		inset-block: calc(var(--step-size) + var(--spacing-1, 0.25rem)) var(--spacing-1, 0.25rem);
+		width: 1px;
+		background: var(--part-border);
+	}
+	.steps__step > :global(:is(h2, h3, h4, h5, h6)) { line-height: var(--step-size); }
+</style>

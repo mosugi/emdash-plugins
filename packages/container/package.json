@@ -1,0 +1,68 @@
+{
+  "name": "@mosugi/emdash-plugin-container",
+  "version": "0.1.0",
+  "description": "EmDash plugin that lays out parts of a Portable Text body as sections (cards, steps, FAQ, tabs, callouts, stats and more), rendered on the server in the site's design with no client-side JavaScript",
+  "type": "module",
+  "author": "mosugi",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/mosugi/emdash-plugins.git",
+    "directory": "packages/container"
+  },
+  "bugs": {
+    "url": "https://github.com/mosugi/emdash-plugins/issues"
+  },
+  "homepage": "https://github.com/mosugi/emdash-plugins/tree/main/packages/container#readme",
+  "keywords": [
+    "emdash",
+    "emdash-plugin",
+    "astro",
+    "portable-text",
+    "sections",
+    "components"
+  ],
+  "exports": {
+    ".": "./src/index.ts",
+    "./plugin": "./src/plugin.ts",
+    "./components": "./src/components.ts",
+    "./admin": "./src/admin.jsx"
+  },
+  "files": [
+    "dist",
+    "src",
+    "scripts"
+  ],
+  "scripts": {
+    "build": "tsdown",
+    "prepack": "tsdown",
+    "typecheck": "tsc -p tsconfig.json",
+    "test": "node --test test/*.test.mjs"
+  },
+  "publishConfig": {
+    "access": "public",
+    "provenance": true,
+    "exports": {
+      ".": {
+        "types": "./dist/index.d.ts",
+        "default": "./dist/index.js"
+      },
+      "./plugin": "./src/plugin.ts",
+      "./components": "./src/components.ts",
+      "./admin": "./src/admin.jsx"
+    }
+  },
+  "peerDependencies": {
+    "astro": ">=6.0.0",
+    "emdash": "^1.5.0"
+  },
+  "devDependencies": {
+    "astro": "^7.3.2",
+    "emdash": "^1.5.0",
+    "tsdown": "^0.23.7",
+    "typescript": "^5.9.3"
+  },
+  "engines": {
+    "node": ">=22.16"
+  }
+}

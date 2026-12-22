@@ -1,0 +1,39 @@
+---
+/** media / media-end: the first image beside the rest of the text. */
+import Blocks from "../lib/Blocks.astro";
+import type { PTNode } from "../lib/group";
+
+const { blocks, pt, side = "start" } = Astro.props as {
+	blocks: PTNode[];
+	pt?: Record<string, unknown>;
+	side?: "start" | "end";
+};
+const index = blocks.findIndex((b) => b?._type === "image");
+const image = index >= 0 ? blocks[index] : undefined;
+const text = image ? blocks.filter((_, i) => i !== index) : blocks;
+---
+
+<div class="media" data-side={side} data-has-image={image ? "" : undefined}>
+	{
+		image && (
+			<div class="media__image">
+				<Blocks value={[image]} pt={pt} />
+			</div>
+		)
+	}
+	<div class="media__text part-stack">
+		<Blocks value={text} pt={pt} />
+	</div>
+</div>
+
+<style>
+	.media[data-has-image] { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: var(--spacing-8, 2rem); align-items: center; }
+	.media[data-side="end"] .media__image { order: 2; }
+	.media__image :global(:is(figure, img)) { width: 100%; height: auto; margin: 0; border-radius: var(--part-radius); }
+	.media__image :global(img) { box-shadow: var(--part-shadow); }
+	.media__text > :global(:is(h2, h3, h4, h5, h6)) { font-size: var(--part-lead-size); }
+	@media (max-width: 640px) {
+		.media[data-has-image] { grid-template-columns: minmax(0, 1fr); gap: var(--part-gap); }
+		.media[data-side="end"] .media__image { order: 0; }
+	}
+</style>

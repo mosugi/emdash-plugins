@@ -1,0 +1,38 @@
+---
+/** profile: the first image as a round avatar beside a name heading and text. */
+import Blocks from "../lib/Blocks.astro";
+import type { PTNode } from "../lib/group";
+
+const { blocks, pt } = Astro.props as { blocks: PTNode[]; pt?: Record<string, unknown> };
+const index = blocks.findIndex((b) => b?._type === "image");
+const image = index >= 0 ? blocks[index] : undefined;
+const text = image ? blocks.filter((_, i) => i !== index) : blocks;
+---
+
+<div class="profile part-card" data-has-image={image ? "" : undefined}>
+	{
+		image && (
+			<div class="profile__avatar">
+				<Blocks value={[image]} pt={pt} />
+			</div>
+		)
+	}
+	<div class="profile__text part-stack">
+		<Blocks value={text} pt={pt} />
+	</div>
+</div>
+
+<style>
+	.profile[data-has-image] { display: grid; grid-template-columns: var(--spacing-16, 4rem) minmax(0, 1fr); gap: var(--part-gap); align-items: center; }
+	.profile__avatar :global(:is(figure, img)) {
+		width: var(--spacing-16, 4rem);
+		height: var(--spacing-16, 4rem);
+		margin: 0;
+		border-radius: 50%;
+		object-fit: cover;
+		aspect-ratio: 1;
+		background: var(--part-muted-bg);
+	}
+	.profile__avatar :global(figcaption) { display: none; }
+	@media (max-width: 480px) { .profile[data-has-image] { grid-template-columns: minmax(0, 1fr); } }
+</style>
