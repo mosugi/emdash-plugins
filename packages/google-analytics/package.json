@@ -1,0 +1,61 @@
+{
+  "name": "@mosugi/emdash-plugin-google-analytics",
+  "version": "0.2.0",
+  "description": "EmDash plugin that reads Google Analytics 4 for the site and for one page (views, active users, engagement time, sources, countries) on demand, as MCP tools, an admin page, a dashboard widget and an entry editor panel. Nothing is stored.",
+  "type": "module",
+  "author": "mosugi",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/mosugi/emdash-plugins.git",
+    "directory": "packages/google-analytics"
+  },
+  "bugs": {
+    "url": "https://github.com/mosugi/emdash-plugins/issues"
+  },
+  "homepage": "https://github.com/mosugi/emdash-plugins/tree/main/packages/google-analytics#readme",
+  "keywords": [
+    "emdash",
+    "emdash-plugin",
+    "astro",
+    "google-analytics",
+    "ga4",
+    "mcp"
+  ],
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "files": [
+    "dist"
+  ],
+  "scripts": {
+    "build": "tsdown",
+    "prepack": "tsdown",
+    "typecheck": "tsc -p tsconfig.json",
+    "test": "node --test test/*.test.mjs"
+  },
+  "publishConfig": {
+    "access": "public",
+    "provenance": true,
+    "exports": {
+      ".": {
+        "types": "./dist/index.d.ts",
+        "default": "./dist/index.js"
+      }
+    }
+  },
+  "peerDependencies": {
+    "astro": ">=6.0.0",
+    "emdash": "^1.5.0"
+  },
+  "devDependencies": {
+    "@mosugi/emdash-analytics-shared": "workspace:*",
+    "astro": "^7.3.2",
+    "emdash": "^1.8.0",
+    "tsdown": "^0.23.7",
+    "typescript": "^5.9.3"
+  },
+  "engines": {
+    "node": ">=22.16"
+  }
+}

@@ -1,0 +1,62 @@
+{
+  "name": "@mosugi/emdash-plugin-search-console",
+  "version": "0.2.0",
+  "description": "EmDash plugin that shows Google Search Console numbers (clicks, impressions, CTR, position, top queries) for the site and for one page, as MCP tools, an admin page, a dashboard widget and an entry editor panel. Read live with a service account; nothing is stored.",
+  "type": "module",
+  "author": "mosugi",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/mosugi/emdash-plugins.git",
+    "directory": "packages/search-console"
+  },
+  "bugs": {
+    "url": "https://github.com/mosugi/emdash-plugins/issues"
+  },
+  "homepage": "https://github.com/mosugi/emdash-plugins/tree/main/packages/search-console#readme",
+  "keywords": [
+    "emdash",
+    "emdash-plugin",
+    "astro",
+    "google",
+    "search-console",
+    "seo",
+    "mcp"
+  ],
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "files": [
+    "dist"
+  ],
+  "scripts": {
+    "build": "tsdown",
+    "prepack": "tsdown",
+    "typecheck": "tsc -p tsconfig.json",
+    "test": "node --test test/*.test.mjs"
+  },
+  "publishConfig": {
+    "access": "public",
+    "provenance": true,
+    "exports": {
+      ".": {
+        "types": "./dist/index.d.ts",
+        "default": "./dist/index.js"
+      }
+    }
+  },
+  "peerDependencies": {
+    "astro": ">=6.0.0",
+    "emdash": "^1.5.0"
+  },
+  "devDependencies": {
+    "@mosugi/emdash-analytics-shared": "workspace:*",
+    "astro": "^7.3.2",
+    "emdash": "^1.8.0",
+    "tsdown": "^0.23.7",
+    "typescript": "^5.9.3"
+  },
+  "engines": {
+    "node": ">=22.16"
+  }
+}
