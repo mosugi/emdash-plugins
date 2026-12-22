@@ -33,7 +33,7 @@ description: "Canvaで画像を作ってEmDashサイトの記事に入れると�
 2. **external-media があるか**：そのサイトのMCPに `external-media__Import_From_Url` と `external-media__Place_Media` があるか確かめる。なければ取り込みはできないので、プラグインの導入（`Place_From_Url` や `Replace_From_Url` しかない場合は 3.0 への更新）が必要だとユーザーに伝えて止める。代わりに管理画面から手で入れる前提で、書き出しURLだけ渡すことはできる。
 3. **記事のコレクションとフィールド**：記事のコレクション（例：`posts`）を `content_get` の結果で確かめる。フィールド名はサイトごとに違う。アイキャッチの画像フィールド名は `content_get` の返り値で確かめる。本文（Portable Text）フィールドがコレクションに1つなら `Place_Media` の `field` を省略してよい。`AMBIGUOUS_FIELD` が返ったら `candidates` から本文に当たるものを選び、`field` を付けて呼び直す。迷うときは `schema_get_collection` でラベルを見る。
 4. **Canvaのフォルダ**：Canvaの「プロジェクト」の中に、`<ドメイン>/<記事スラッグ>` の2階層で置く。
-   - ドメインは `settings_get` の `url` のホスト名（例：`mosugi.com`、`dojo.mosugi.com`）。サイト名（mosugeek など）ではなくドメインを使う。
+   - ドメインは `settings_get` の `url` のホスト名（例：`example.com`、`blog.example.com`）。サイト名ではなくドメインを使う。
    - `search-folders` でドメイン名のフォルダを探し、なければ `create-folder`（parent は `root`）で作る。その中に記事のスラッグのフォルダを `list-folder-items` で探し、なければ作る。
    - その記事のために作る生成画像とデザイン（アイキャッチ、本文画像、生成画像）は、すべて `move-item-to-folder` で記事のフォルダに入れる。ドメインのフォルダに直接置かない。
    - 既存のほかのフォルダ（サイト名のフォルダなど）は、ユーザーに言われない限り動かさない。
@@ -90,7 +90,7 @@ description: "Canvaで画像を作ってEmDashサイトの記事に入れると�
 2. 見つかったら `get-brand-template-dataset` で差し込み項目の名前と型を確かめ、どのページがアイキャッチかをサムネイルで見る。決めたテンプレートのID・差し込み項目・ページは、同じ会話の中では再利用する。
 3. 候補が複数あって決められないときは、勝手に選ばずユーザーに確認する。テンプレートを新しく作るのは、ユーザーが求めたときだけ。
 
-例：mosugeek では「mosugeek記事アイキャッチテンプレート」（1200×630、差し込み項目 `title` と `category`、1ページ目がアイキャッチ）を使っている。
+例：「記事アイキャッチテンプレート」（1200×630、差し込み項目 `title` と `category`、1ページ目がアイキャッチ）のような形のテンプレートを使う。
 
 #### 差し込む
 
