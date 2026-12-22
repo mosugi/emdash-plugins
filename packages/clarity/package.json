@@ -1,6 +1,6 @@
 {
   "name": "@mosugi/emdash-plugin-clarity",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "EmDash plugin that shows Microsoft Clarity's main numbers (sessions, users, scroll depth, engagement time, rage and dead clicks) for the site and for one page, from the Data Export API, as an admin page, a dashboard widget, an entry editor panel and MCP tools. Nothing is stored.",
   "type": "module",
   "author": "mosugi",

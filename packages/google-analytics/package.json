@@ -1,6 +1,6 @@
 {
   "name": "@mosugi/emdash-plugin-google-analytics",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "EmDash plugin that reads Google Analytics 4 for the site and for one page (views, active users, engagement time, sources, countries) on demand, as MCP tools, an admin page, a dashboard widget and an entry editor panel. Nothing is stored.",
   "type": "module",
   "author": "mosugi",

@@ -1,6 +1,6 @@
 {
   "name": "@mosugi/emdash-plugin-cloudflare-web-analytics",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "description": "EmDash plugin that reads Cloudflare Web Analytics for one page (pageviews, visits, referrers, countries) on demand, as an MCP tool, an admin page and an entry editor panel. Nothing is stored.",
   "type": "module",
   "author": "mosugi",
