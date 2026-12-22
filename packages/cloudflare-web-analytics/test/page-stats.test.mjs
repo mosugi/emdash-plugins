@@ -4,14 +4,19 @@ import { test } from "node:test";
 
 const { createPlugin, dashboardUrl, parseTarget, pathVariants, buildFilter, likePattern, parseExcludePaths, samplingNote } = await import(new URL("../dist/index.js", import.meta.url).href);
 
+const DAY = 86_400_000;
 const today = new Date().toISOString().slice(0, 10);
+const yesterday = new Date(Date.parse(`${today}T00:00:00Z`) - DAY).toISOString().slice(0, 10);
+/** Where a period of `days` complete UTC days ending yesterday starts. */
+const startOf = (days) => new Date(Date.parse(`${today}T00:00:00Z`) - days * DAY).toISOString();
 const sample = {
   data: {
     viewer: {
       accounts: [
         {
           total: [{ count: 50, sum: { visits: 40 } }],
-          daily: [{ count: 50, sum: { visits: 40 }, dimensions: { date: today } }],
+          previous: [{ count: 40, sum: { visits: 40 } }],
+          daily: [{ count: 50, sum: { visits: 40 }, dimensions: { date: yesterday } }],
           referrers: [{ count: 40, dimensions: { refererHost: "" } }, { count: 10, dimensions: { refererHost: "www.google.com" } }],
           countries: [{ count: 30, dimensions: { countryName: "JP" } }],
         },
@@ -87,7 +92,8 @@ test("Page_Stats queries one page and shapes the answer", async () => {
   assert.equal(out.host, "example.com");
   assert.deepEqual(out.referrers, [{ source: "(direct)", pageviews: 40 }, { source: "www.google.com", pageviews: 10 }]);
   assert.deepEqual(out.countries, [{ country: "JP", pageviews: 30 }]);
-  assert.ok(out.daily.length >= 7 && out.daily.length <= 8);
+  assert.equal(out.daily.length, 7);
+  assert.equal(out.daily.at(-1).date, yesterday);
   assert.equal(out.daily.at(-1).pageviews, 50);
   assert.ok(out.daily.slice(0, -1).every((d) => d.pageviews === 0));
 
@@ -102,6 +108,63 @@ test("Page_Stats queries one page and shapes the answer", async () => {
   assert.ok(and.some((f) => f.bot === 0));
   assert.ok(and.some((f) => f.requestHost === "example.com"));
   assert.deepEqual(and.find((f) => f.requestPath_in).requestPath_in, ["/posts/hello", "/posts/hello/"]);
+  assert.equal(and[1].datetime_geq, startOf(7));
+  assert.equal(and[2].datetime_lt, `${today}T00:00:00.000Z`);
+
+  // The previous period of the same length comes in the same request.
+  const previous = variables.previousFilter.AND;
+  assert.equal(previous[1].datetime_geq, startOf(14));
+  assert.equal(previous[2].datetime_lt, startOf(7));
+  assert.match(calls[0].body.query, /previous: rumPageloadEventsAdaptiveGroups\(filter: \$previousFilter/);
+
+  // Fields shared by the analytics plugins.
+  assert.deepEqual(out.period, { start: startOf(7).slice(0, 10), end: yesterday, days: 7, timeZone: "UTC" });
+  assert.deepEqual(out.previousPeriod, { start: startOf(14).slice(0, 10), end: new Date(Date.parse(startOf(7)) - DAY).toISOString().slice(0, 10), days: 7, timeZone: "UTC" });
+  assert.equal(out.path, "/posts/hello/");
+  assert.equal(out.url, "https://example.com/posts/hello/");
+  assert.deepEqual(out.metrics, [
+    { name: "pageviews", label: "閲覧数", unit: "count", value: 50, previous: 40, change: 10, changeRate: 0.25 },
+    { name: "visits", label: "訪問数", unit: "count", value: 40, previous: 40, change: 0, changeRate: 0 },
+  ]);
+  assert.equal(out.links[0].url, out.dashboardUrl);
+  assert.equal(out.cached, false);
+  assert.ok(Math.abs(Date.parse(out.fetchedAt) - Date.now()) < 60_000);
+});
+
+test("answers are kept in memory for cacheMinutes, and 0 keeps nothing", async () => {
+  let clock = Date.parse("2026-12-20T03:00:00Z");
+  const plugin = createPlugin({}, { env: {}, now: () => clock });
+  const call = async (settings) => {
+    const { ctx, calls } = makeCtx({ url: "/posts/hello", days: 7 }, { settings });
+    return { out: await plugin.routes["page-stats"].handler(ctx), calls };
+  };
+  const first = await call(configured);
+  assert.equal(first.calls.length, 1);
+  assert.equal(first.out.cached, false);
+  clock += 5 * 60_000;
+  const second = await call(configured);
+  assert.equal(second.calls.length, 0);
+  assert.equal(second.out.cached, true);
+  assert.equal(second.out.fetchedAt, first.out.fetchedAt);
+  clock += 6 * 60_000;
+  assert.equal((await call(configured)).calls.length, 1);
+
+  // Another token is another key; a setting of 0 asks Cloudflare every time.
+  assert.equal((await call({ ...configured, apiToken: "other" })).calls.length, 1);
+  const none = createPlugin({}, { env: {}, now: () => clock });
+  for (let i = 0; i < 2; i++) {
+    const { ctx, calls } = makeCtx({ url: "/posts/hello", days: 7 }, { settings: { ...configured, cacheMinutes: 0 } });
+    await none.routes["page-stats"].handler(ctx);
+    assert.equal(calls.length, 1);
+  }
+
+  // Failures are never kept.
+  const failing = createPlugin({}, { env: {}, now: () => clock });
+  for (let i = 0; i < 2; i++) {
+    const { ctx, calls } = makeCtx({ url: "/" }, { settings: configured, status: 500, response: { data: null, errors: [{ message: "boom" }] } });
+    assert.equal((await failing.routes["page-stats"].handler(ctx)).error, "UPSTREAM_ERROR");
+    assert.equal(calls.length, 1);
+  }
 });
 
 test("a path uses the configured hostname, or every host without one", async () => {
@@ -159,13 +222,23 @@ test("an entry uses its public URL; unpublished entries have none", async () => 
   assert.equal((await plugin.routes["page-stats"].handler(b.ctx)).error, "NO_PUBLIC_URL");
 });
 
-test("Cloudflare errors are passed on with a hint for permission problems", async () => {
+test("Cloudflare errors map to the shared error codes, with a hint for permission problems", async () => {
   const plugin = createPlugin({}, { env: {} });
   const { ctx } = makeCtx({ url: "/" }, { settings: configured, status: 403, response: { data: null, errors: [{ message: "not authorized" }] } });
   const out = await plugin.routes["page-stats"].handler(ctx);
-  assert.equal(out.error, "CLOUDFLARE_ERROR");
+  assert.equal(out.error, "AUTH_ERROR");
   assert.match(out.message, /not authorized/);
   assert.match(out.message, /Account Analytics/);
+
+  const limited = makeCtx({ url: "/a" }, { settings: configured, status: 429, response: { data: null, errors: [{ message: "slow down" }] } });
+  assert.equal((await plugin.routes["page-stats"].handler(limited.ctx)).error, "RATE_LIMITED");
+  const noAccount = makeCtx({ url: "/b" }, { settings: configured, response: { data: { viewer: { accounts: [] } } } });
+  assert.equal((await plugin.routes["page-stats"].handler(noAccount.ctx)).error, "AUTH_ERROR");
+  const offline = makeCtx({ url: "/c" }, { settings: configured });
+  offline.ctx.http.fetch = async () => { throw new Error("offline"); };
+  assert.equal((await plugin.routes["page-stats"].handler(offline.ctx)).error, "UNREACHABLE");
+  const bad = makeCtx({ url: "posts/a" }, { settings: configured });
+  assert.equal((await plugin.routes["page-stats"].handler(bad.ctx)).error, "INVALID_INPUT");
 });
 
 test("Site_Stats returns the site overview as JSON", async () => {
@@ -185,7 +258,7 @@ test("Site_Stats returns the site overview as JSON", async () => {
 
   const defaults = makeCtx({}, { settings: configured, response: site });
   const d = await plugin.routes["site-stats"].handler(defaults.ctx);
-  assert.equal(d.days, 30);
+  assert.equal(d.days, 28);
   assert.equal(defaults.calls[0].body.variables.top, 10);
 
   const bad = makeCtx({ days: 200 }, { settings: configured, response: site });
@@ -193,7 +266,7 @@ test("Site_Stats returns the site overview as JSON", async () => {
   assert.equal(bad.calls.length, 0);
 });
 
-test("admin page opens on the site overview for 30 days", async () => {
+test("admin page opens on the site overview for 28 days", async () => {
   const plugin = createPlugin({}, { env: {} });
   const { ctx, calls } = makeCtx({ type: "page_load", page: "/" }, { settings: configured, response: site });
   const out = await plugin.routes.admin.handler(ctx);
@@ -207,16 +280,18 @@ test("admin page opens on the site overview for 30 days", async () => {
   const vitalsFilter = calls[0].body.variables.vitalsFilter.AND;
   assert.ok(!vitalsFilter.some((f) => "bot" in f));
   assert.ok(vitalsFilter.some((f) => f.requestPath_notlike === "%/_emdash%"));
-  const from = Date.parse(filter[1].datetime_geq);
-  assert.ok(Math.abs(Date.now() - from - 30 * 86_400_000) < 60_000);
+  assert.equal(filter[1].datetime_geq, startOf(28));
+  assert.ok(calls[0].body.variables.previousFilter.AND.some((f) => f.requestPath_notlike === "%/_emdash%"));
 
   const stats = out.blocks.filter((b) => b.type === "stats");
-  assert.deepEqual(stats[0].items.map((i) => i.value), [250, 240]);
+  assert.deepEqual(stats[0].items.map((i) => i.value), ["250", "240"]);
+  assert.equal(stats[0].items[0].description, "前期間 40（+525.0%）");
+  assert.equal(stats[0].items[0].trend, "up");
   assert.deepEqual(stats[1].items.map((i) => i.value), ["3.24 秒", "64 ms", "0.05"]);
   assert.equal(stats[1].items[0].description, "良好 50%");
   const pages = out.blocks.find((b) => b.page_action_id === "pages");
   assert.deepEqual(pages.rows.map((r) => r.page), ["example.com/", "blog.example.com/posts/a"]);
-  assert.deepEqual(pages.rows[1].open.value, { target: "https://blog.example.com/posts/a", days: 30 });
+  assert.deepEqual(pages.rows[1].open.value, { target: "https://blog.example.com/posts/a", days: 28 });
   const tables = out.blocks.filter((b) => b.type === "columns").flatMap((b) => b.columns.flat()).map((t) => t.page_action_id);
   assert.deepEqual(tables, ["referrers", "countries", "devices", "browsers"]);
   assert.ok(out.blocks.some((b) => b.type === "form"));
@@ -227,8 +302,7 @@ test("site overview counts only the configured hostname and follows the period b
   const { ctx, calls } = makeCtx({ type: "block_action", action_id: "site_period", value: 7 }, { settings: configured, response: site });
   const out = await plugin.routes.admin.handler(ctx);
   assert.ok(calls[0].body.variables.filter.AND.some((f) => f.requestHost === "example.com"));
-  const from = Date.parse(calls[0].body.variables.filter.AND[1].datetime_geq);
-  assert.ok(Math.abs(Date.now() - from - 7 * 86_400_000) < 60_000);
+  assert.equal(calls[0].body.variables.filter.AND[1].datetime_geq, startOf(7));
   assert.equal(out.blocks.find((b) => b.page_action_id === "pages").rows[0].page, "/");
   assert.equal(out.blocks.find((b) => b.type === "actions").elements.find((e) => e.style === "primary").value, 7);
 });
@@ -244,10 +318,9 @@ test("a top page or a typed URL drills down to that page", async () => {
 
   const { ctx, calls } = makeCtx({ type: "form_submit", action_id: "show", values: { target: "/posts/hello", days: "90" } }, { settings: configured });
   const shown = await plugin.routes.admin.handler(ctx);
-  assert.deepEqual(shown.blocks.find((b) => b.type === "stats").items.map((i) => i.value), [50, 40]);
+  assert.deepEqual(shown.blocks.find((b) => b.type === "stats").items.map((i) => i.value), ["50", "40"]);
   assert.equal(shown.blocks.filter((b) => b.type === "table").length, 2);
-  const from = Date.parse(calls[0].body.variables.filter.AND[1].datetime_geq);
-  assert.ok(Math.abs(Date.now() - from - 90 * 86_400_000) < 60_000);
+  assert.equal(calls[0].body.variables.filter.AND[1].datetime_geq, startOf(90));
 });
 
 test("admin page and widget ask for settings when unconfigured", async () => {
@@ -266,8 +339,7 @@ test("dashboard widget shows the last 7 days and the top pages", async () => {
   const { ctx, calls } = makeCtx({ type: "page_load", page: "widget:overview" }, { settings: configured, response: site });
   const out = await plugin.routes.admin.handler(ctx);
   assert.equal(calls[0].body.variables.top, 5);
-  const from = Date.parse(calls[0].body.variables.filter.AND[1].datetime_geq);
-  assert.ok(Math.abs(Date.now() - from - 7 * 86_400_000) < 60_000);
+  assert.equal(calls[0].body.variables.filter.AND[1].datetime_geq, startOf(7));
   // The sample data is sampled 1 in 10, so a note follows the table.
   assert.deepEqual(out.blocks.map((b) => b.type), ["stats", "chart", "table", "context", "actions"]);
   assert.deepEqual(out.blocks[2].columns.map((c) => c.key), ["page", "pageviews"]);
@@ -287,8 +359,7 @@ test("editor panel shows the entry's stats, and waits for a saved, published ent
   const panel = await plugin.routes["editor-panel"].handler(ctx);
   assert.ok(panel.blocks.some((b) => b.type === "stats"));
   assert.ok(calls[0].body.variables.filter.AND.some((f) => f.requestHost === "example.com"));
-  const from = Date.parse(calls[0].body.variables.filter.AND[1].datetime_geq);
-  assert.ok(Math.abs(Date.now() - from - 7 * 86_400_000) < 60_000);
+  assert.equal(calls[0].body.variables.filter.AND[1].datetime_geq, startOf(7));
 });
 
 test("a Web Vitals percentile Cloudflare cannot give is null, not a score", async () => {
@@ -311,11 +382,11 @@ test("stats link to the same numbers on the Cloudflare dashboard", async () => {
   const to = new Date("2026-12-19T10:00:00.456Z");
   assert.equal(
     dashboardUrl({ accountId: "acc", host: "example.com", path: "/posts/hello", days: 7, from, to }),
-    "https://dash.cloudflare.com/acc/web-analytics/overview?host=example.com&path=%2Fposts%2Fhello&time=7d",
+    "https://dash.cloudflare.com/acc/web-analytics/overview?host=example.com&path=%2Fposts%2Fhello&time=2026-12-09T10:00:00Z/2026-12-19T10:00:00Z",
   );
   assert.equal(
     dashboardUrl({ accountId: "acc", siteTag: "tag", host: "example.com", path: null, days: 30, from, to }),
-    "https://dash.cloudflare.com/acc/web-analytics/overview?siteTag~in=tag&host=example.com&time=30d",
+    "https://dash.cloudflare.com/acc/web-analytics/overview?siteTag~in=tag&host=example.com&time=2026-12-09T10:00:00Z/2026-12-19T10:00:00Z",
   );
   assert.equal(
     dashboardUrl({ accountId: "acc", host: null, path: null, days: 10, from, to }),
@@ -326,7 +397,7 @@ test("stats link to the same numbers on the Cloudflare dashboard", async () => {
   const plugin = createPlugin({}, { env: {} });
   const mcp = makeCtx({ url: "https://example.com/posts/hello/", days: 7, top: 5 }, { settings: configured });
   const out = await plugin.routes["page-stats"].handler(mcp.ctx);
-  assert.equal(out.dashboardUrl, "https://dash.cloudflare.com/acc/web-analytics/overview?siteTag~in=tag&host=example.com&path=%2Fposts%2Fhello&time=7d");
+  assert.equal(out.dashboardUrl, `https://dash.cloudflare.com/acc/web-analytics/overview?siteTag~in=tag&host=example.com&path=%2Fposts%2Fhello&time=${startOf(7).replace(".000", "")}/${today}T00:00:00Z`);
 
   const page = makeCtx({ type: "form_submit", action_id: "show", values: { target: "/posts/hello", days: "90" } }, { settings: configured });
   const shown = await plugin.routes.admin.handler(page.ctx);
@@ -338,7 +409,7 @@ test("stats link to the same numbers on the Cloudflare dashboard", async () => {
   const overview = await plugin.routes.admin.handler(whole.ctx);
   const siteLink = overview.blocks.flatMap((b) => (b.type === "actions" ? b.elements : [])).find((e) => e.type === "link");
   assert.equal(siteLink.label, "Cloudflare で開く");
-  assert.equal(siteLink.target.url, "https://dash.cloudflare.com/acc/web-analytics/overview?siteTag~in=tag&time=30d");
+  assert.equal(siteLink.target.url, `https://dash.cloudflare.com/acc/web-analytics/overview?siteTag~in=tag&time=${startOf(28).replace(".000", "")}/${today}T00:00:00Z`);
   const linkIndex = overview.blocks.findIndex((b) => b.type === "actions" && b.elements.includes(siteLink));
   assert.match(overview.blocks[linkIndex + 1].text, /\*\/_emdash/);
 });

@@ -2,7 +2,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 
-const { createPlugin, dataDate, dateRange, hostRegex, pageRegex, parseTarget, propertyHost, queryBody, searchConsoleUrl, signAssertion } = await import(
+const { compareQueries, createPlugin, dataDate, dateRange, hasPreviousData, historyStart, hostRegex, metricList, previousRange, pageRegex, parseTarget, propertyHost, queryBody, searchConsoleUrl, signAssertion } = await import(
   new URL("../dist/index.js", import.meta.url).href
 );
 
@@ -18,6 +18,7 @@ const keyJson = JSON.stringify({ type: "service_account", client_email: "reader@
 
 const NOW = Date.parse("2026-12-19T21:00:00Z"); // 13:00 on 2026-12-19 in Los Angeles
 const today = "2026-12-19";
+const yesterday = "2026-12-18";
 
 function row(keys, clicks, impressions, ctr, position) {
   return { ...(keys ? { keys } : {}), clicks, impressions, ctr, position };
@@ -25,11 +26,17 @@ function row(keys, clicks, impressions, ctr, position) {
 
 const answers = {
   "": { rows: [row(null, 12, 340, 0.0352941, 8.4567)] },
-  date: { rows: [row([today], 3, 40, 0.075, 6.2)] },
-  query: { rows: [row(["emdash plugin"], 5, 60, 0.0833, 3.1)] },
+  date: { rows: [row([yesterday], 3, 40, 0.075, 6.2)] },
+  query: { rows: [row(["emdash plugin"], 5, 60, 0.0833, 3.1), row(["emdash"], 1, 90, 0.0111, 12.4)] },
   page: { rows: [row(["https://example.com/posts/a"], 7, 100, 0.07, 4.4), row(["https://dojo.example.com/posts/b"], 1, 20, 0.05, 9)] },
   country: { rows: [row(["jpn"], 10, 300, 0.033, 8)] },
   device: { rows: [row(["MOBILE"], 8, 200, 0.04, 7)] },
+};
+
+// The previous period's answers (any request that ends before yesterday).
+const previousAnswers = {
+  "": { rows: [row(null, 6, 200, 0.03, 10.2)] },
+  query: { rows: [row(["emdash plugin"], 2, 30, 0.0667, 5), row(["old query"], 1, 10, 0.1, 9)] },
 };
 
 function makeCtx(input, { settings = {}, publicUrl = "https://example.com/posts/hello", ui, tokenStatus = 200, apiStatus = 200, apiBody } = {}) {
@@ -49,7 +56,8 @@ function makeCtx(input, { settings = {}, publicUrl = "https://example.com/posts/
         const body = JSON.parse(init.body);
         calls.push({ url, init, body });
         const dimension = (body.dimensions ?? []).join(",");
-        const out = apiBody ?? (apiStatus === 200 ? answers[dimension] : { error: { code: apiStatus, message: "User does not have sufficient permission for site 'sc-domain:example.com'." } });
+        const table = body.endDate < yesterday ? previousAnswers : answers;
+        const out = apiBody ?? (apiStatus === 200 ? (table[dimension] ?? { rows: [] }) : { error: { code: apiStatus, message: "User does not have sufficient permission for site 'sc-domain:example.com'." } });
         return new Response(JSON.stringify(out), { status: apiStatus, headers: { "content-type": "application/json" } });
       },
     },
@@ -76,7 +84,18 @@ test("helpers", () => {
   assert.equal(hostRegex("example.com"), "^https?://example\\.com(/|$)");
   assert.equal(dataDate(NOW), today);
   assert.equal(dataDate(Date.parse("2026-12-20T05:00:00Z")), today, "still the 19th in Los Angeles");
-  assert.deepEqual(dateRange(7, NOW), { from: "2026-12-13", to: today });
+  assert.deepEqual(dateRange(7, NOW), { from: "2026-12-12", to: yesterday });
+  assert.deepEqual(previousRange(7, NOW), { from: "2026-12-05", to: "2026-12-11" });
+  const list = metricList({ clicks: 12, impressions: 340, ctr: 0.0353, position: 8.5 }, { clicks: 6, impressions: 0, ctr: 0, position: 0 });
+  assert.deepEqual(list.map((m) => [m.name, m.unit, m.value, m.previous, m.changeRate]), [
+    ["clicks", "count", 12, 6, 1],
+    ["impressions", "count", 340, 0, null],
+    ["ctr", "ratio", 0.0353, 0, null],
+    ["position", "position", 8.5, null, null],
+  ]);
+  const compared = compareQueries(answers.query, previousAnswers.query, "impressions", 5);
+  assert.deepEqual(compared.map((q) => [q.query, q.impressions, q.previous?.impressions ?? null]), [["emdash", 90, null], ["emdash plugin", 60, 30]]);
+  assert.deepEqual(compareQueries(answers.query, previousAnswers.query, "clicks", 1).map((q) => q.query), ["emdash plugin"]);
   assert.deepEqual(queryBody({ from: "a", to: "b", dimensions: [], regex: null, rowLimit: 1 }), { startDate: "a", endDate: "b", type: "web", dataState: "all", rowLimit: 1 });
   assert.equal(
     searchConsoleUrl({ siteUrl: "sc-domain:example.com", page: { host: "example.com", path: "/posts/a" } }),
@@ -109,12 +128,17 @@ test("Page_Stats signs in, filters one page and shapes the answer", async () => 
   assert.equal(calls[0].url, "https://oauth2.googleapis.com/token");
   assert.equal(calls[0].form.get("grant_type"), "urn:ietf:params:oauth:grant-type:jwt-bearer");
   const api = calls.slice(1);
-  assert.equal(api.length, 4);
+  assert.equal(api.length, 5);
   assert.equal(api[0].url, "https://searchconsole.googleapis.com/webmasters/v3/sites/sc-domain%3Aexample.com/searchAnalytics/query");
   assert.equal(api[0].init.headers.authorization, "Bearer ya29.test");
+  assert.deepEqual(api.map((c) => [c.body.startDate, c.body.endDate]), [
+    ["2026-12-12", yesterday],
+    ["2026-12-12", yesterday],
+    ["2026-12-05", "2026-12-11"],
+    ["2026-12-12", yesterday],
+    ["2026-12-12", yesterday],
+  ]);
   for (const call of api) {
-    assert.equal(call.body.startDate, "2026-12-13");
-    assert.equal(call.body.endDate, today);
     assert.equal(call.body.dataState, "all");
     assert.deepEqual(call.body.dimensionFilterGroups, [{ filters: [{ dimension: "page", operator: "includingRegex", expression: "^https?://example\\.com/posts/hello/?$" }] }]);
   }
@@ -124,9 +148,22 @@ test("Page_Stats signs in, filters one page and shapes the answer", async () => 
   assert.equal(stats.ctr, 0.0353);
   assert.equal(stats.position, 8.5);
   assert.equal(stats.daily.length, 7);
-  assert.deepEqual(stats.daily.at(-1), { date: today, clicks: 3, impressions: 40, ctr: 0.075, position: 6.2 });
-  assert.deepEqual(stats.daily[0], { date: "2026-12-13", clicks: 0, impressions: 0, ctr: 0, position: 0 });
-  assert.deepEqual(stats.queries, [{ query: "emdash plugin", clicks: 5, impressions: 60, ctr: 0.0833, position: 3.1 }]);
+  assert.deepEqual(stats.daily.at(-1), { date: yesterday, clicks: 3, impressions: 40, ctr: 0.075, position: 6.2 });
+  assert.deepEqual(stats.daily[0], { date: "2026-12-12", clicks: 0, impressions: 0, ctr: 0, position: 0 });
+  assert.deepEqual(stats.queries[0], { query: "emdash plugin", clicks: 5, impressions: 60, ctr: 0.0833, position: 3.1 });
+  assert.deepEqual(stats.period, { start: "2026-12-12", end: yesterday, days: 7, timeZone: "America/Los_Angeles" });
+  assert.deepEqual(stats.previousPeriod, { start: "2026-12-05", end: "2026-12-11", days: 7, timeZone: "America/Los_Angeles" });
+  assert.equal(stats.path, "/posts/hello/");
+  assert.equal(stats.url, "https://example.com/posts/hello/");
+  assert.deepEqual(stats.metrics.map((m) => [m.name, m.value, m.previous, m.change]), [
+    ["clicks", 12, 6, 6],
+    ["impressions", 340, 200, 140],
+    ["ctr", 0.0353, 0.03, 0.0053],
+    ["position", 8.5, 10.2, -1.7],
+  ]);
+  assert.deepEqual(stats.links, [{ label: "Search Console で開く", url: stats.searchConsoleUrl }]);
+  assert.equal(stats.cached, false);
+  assert.equal(stats.fetchedAt, new Date(NOW).toISOString());
   assert.equal(stats.countries[0].country, "JPN");
   assert.match(stats.searchConsoleUrl, /page=!https%3A%2F%2Fexample\.com%2Fposts%2Fhello%2F$/);
 });
@@ -151,7 +188,10 @@ test("Site_Stats counts the whole property, or one host", async () => {
   assert.equal(stats.daily.length, 28);
   assert.equal(stats.pages.length, 2);
   assert.equal(stats.devices[0].device, "mobile");
-  assert.equal(whole.calls.filter((c) => c.body).length, 6);
+  assert.equal(whole.calls.filter((c) => c.body).length, 7);
+  assert.equal(stats.period.start, "2026-11-21");
+  assert.equal(stats.previousPeriod.end, "2026-11-20");
+  assert.equal(stats.metrics[0].previous, 6);
   assert.ok(whole.calls.filter((c) => c.body).every((c) => !c.body.dimensionFilterGroups));
   assert.equal(stats.searchConsoleUrl, "https://search.google.com/search-console/performance/search-analytics?resource_id=sc-domain%3Aexample.com");
 
@@ -168,15 +208,22 @@ test("failures come back as ok: false", async () => {
   assert.match(missing.message, /GOOGLE_SERVICE_ACCOUNT_KEY/);
 
   const bad = await route(plugin, "site-stats")(makeCtx({}, { settings: { ...configured, serviceAccountKey: "not json" } }).ctx);
-  assert.equal(bad.error, "INVALID_KEY");
+  assert.equal(bad.error, "NOT_CONFIGURED");
 
   const refused = await route(createPlugin({}, deps), "site-stats")(makeCtx({}, { settings: configured, tokenStatus: 400 }).ctx);
   assert.equal(refused.error, "AUTH_ERROR");
   assert.match(refused.message, /Invalid JWT Signature/);
 
   const forbidden = await route(createPlugin({}, deps), "page-stats")(makeCtx({ url: "/posts/a" }, { settings: configured, apiStatus: 403 }).ctx);
-  assert.equal(forbidden.error, "GOOGLE_ERROR");
+  assert.equal(forbidden.error, "AUTH_ERROR");
   assert.match(forbidden.message, /reader@project\.iam\.gserviceaccount\.com as a user/);
+
+  const limited = await route(createPlugin({}, deps), "page-stats")(makeCtx({ url: "/posts/a" }, { settings: configured, apiStatus: 429 }).ctx);
+  assert.equal(limited.error, "RATE_LIMITED");
+  const broken = await route(createPlugin({}, deps), "page-stats")(makeCtx({ url: "/posts/a" }, { settings: configured, apiStatus: 500 }).ctx);
+  assert.equal(broken.error, "UPSTREAM_ERROR");
+  const typo = await route(plugin, "page-stats")(makeCtx({ url: "posts/a" }, { settings: configured }).ctx);
+  assert.equal(typo.error, "INVALID_INPUT");
 
   const invalid = await route(plugin, "page-stats")(makeCtx({ days: 7 }, { settings: configured }).ctx);
   assert.equal(invalid.error, "INVALID_INPUT");
@@ -192,8 +239,10 @@ test("admin page, drill-down, widget and editor panel", async () => {
   const page = await admin(makeCtx({ type: "page_load", page: "/" }, { settings: configured }).ctx);
   assert.equal(page.blocks[0].text, "Search Console");
   const stats = page.blocks.find((b) => b.type === "stats");
-  assert.deepEqual(stats.items.map((i) => i.label), ["クリック数", "表示回数", "CTR", "平均掲載順位"]);
-  assert.equal(stats.items[2].value, "3.5%");
+  assert.deepEqual(stats.items.map((i) => i.label), ["クリック数", "表示回数", "クリック率", "平均掲載順位"]);
+  assert.deepEqual(stats.items.map((i) => i.value), ["12", "340", "3.5%", "8.5"]);
+  assert.equal(stats.items[0].description, "前期間 6（+100.0%）");
+  assert.equal(stats.items[3].trend, "up", "a smaller position is better");
   const pages = page.blocks.find((b) => b.page_action_id === "pages");
   assert.equal(pages.rows[0].name, "/posts/a");
   assert.equal(pages.rows[1].name, "dojo.example.com/posts/b");
@@ -215,7 +264,13 @@ test("admin page, drill-down, widget and editor panel", async () => {
 
   const panel = await route(plugin, "editor-panel")(makeCtx({ type: "page_load" }, { settings: configured, ui: { entry: { collection: "posts", id: "1" } } }).ctx);
   assert.equal(panel.blocks[0].type, "actions");
-  assert.ok(panel.blocks.some((b) => b.page_action_id === "queries"));
+  assert.equal(panel.blocks.find((b) => b.type === "stats").items.length, 4);
+  const queries = panel.blocks.find((b) => b.page_action_id === "page_queries");
+  assert.deepEqual(queries.columns.map((c) => c.key), ["query", "impressions", "impressionsChange", "clicks", "position", "positionChange"]);
+  assert.deepEqual(queries.rows, [
+    { query: "emdash", impressions: 90, impressionsChange: "新規", clicks: 1, position: "12.4", positionChange: "-" },
+    { query: "emdash plugin", impressions: 60, impressionsChange: "+30", clicks: 5, position: "3.1", positionChange: "↑1.9" },
+  ]);
 
   const unpublished = await route(plugin, "editor-panel")(makeCtx({ type: "page_load" }, { settings: configured, publicUrl: null, ui: { entry: { collection: "posts", id: "1" } } }).ctx);
   assert.match(unpublished.blocks[0].text, /公開すると/);
@@ -224,6 +279,82 @@ test("admin page, drill-down, widget and editor panel", async () => {
 test("plugin descriptor", () => {
   const plugin = createPlugin();
   assert.deepEqual(plugin.allowedHosts, ["oauth2.googleapis.com", "searchconsole.googleapis.com"]);
-  assert.deepEqual(Object.keys(plugin.mcp.tools), ["Site_Stats", "Page_Stats"]);
+  assert.deepEqual(Object.keys(plugin.mcp.tools), ["Site_Stats", "Page_Stats", "Page_Queries"]);
+  assert.deepEqual(plugin.admin.settingsSchema.cacheMinutes, { type: "number", label: "キャッシュする時間（分）", description: plugin.admin.settingsSchema.cacheMinutes.description, default: 10, min: 0, max: 60 });
   for (const r of Object.values(plugin.routes)) assert.equal(r.permission, "content:read_drafts");
+});
+
+test("Page_Queries compares each query with the previous period", async () => {
+  const plugin = createPlugin({}, deps);
+  const { ctx, calls } = makeCtx({ url: "https://example.com/posts/hello", days: 7, limit: 5 }, { settings: configured });
+  const out = await route(plugin, "page-queries")(ctx);
+  assert.equal(out.ok, true, JSON.stringify(out));
+  const api = calls.filter((c) => c.body);
+  assert.deepEqual(api.map((c) => [c.body.dimensions ?? [], c.body.rowLimit, c.body.endDate]), [
+    [[], 1, yesterday],
+    [[], 1, "2026-12-11"],
+    [["query"], 250, yesterday],
+    [["query"], 250, "2026-12-11"],
+  ]);
+  assert.equal(out.sort, "impressions");
+  assert.deepEqual(out.queries, [
+    { query: "emdash", clicks: 1, impressions: 90, ctr: 0.0111, position: 12.4, previous: null },
+    { query: "emdash plugin", clicks: 5, impressions: 60, ctr: 0.0833, position: 3.1, previous: { clicks: 2, impressions: 30, ctr: 0.0667, position: 5 } },
+  ]);
+  assert.equal(out.metrics[1].previous, 200);
+  assert.equal(out.path, "/posts/hello");
+
+  const byClicks = makeCtx({ url: "/posts/hello", limit: 1, sort: "clicks" }, { settings: configured });
+  const clicks = await route(plugin, "page-queries")(byClicks.ctx);
+  assert.deepEqual(clicks.queries.map((q) => q.query), ["emdash plugin"]);
+  assert.equal(byClicks.calls.filter((c) => c.body)[2].body.rowLimit, 1);
+
+  const tooMany = await route(plugin, "page-queries")(makeCtx({ url: "/posts/hello", limit: 101 }, { settings: configured }).ctx);
+  assert.equal(tooMany.error, "INVALID_INPUT");
+});
+
+test("answers are cached in memory for cacheMinutes; failures and other keys are not", async () => {
+  let now = NOW;
+  const plugin = createPlugin({}, { env: {}, now: () => now });
+  const first = makeCtx({ url: "/posts/hello", days: 7 }, { settings: configured });
+  assert.equal((await route(plugin, "page-stats")(first.ctx)).cached, false);
+
+  now += 5 * 60_000;
+  const second = makeCtx({ url: "/posts/hello", days: 7 }, { settings: configured });
+  const hit = await route(plugin, "page-stats")(second.ctx);
+  assert.equal(hit.cached, true);
+  assert.equal(hit.fetchedAt, new Date(NOW).toISOString());
+  assert.equal(second.calls.length, 0);
+
+  const other = makeCtx({ url: "/posts/hello", days: 28 }, { settings: configured });
+  assert.equal((await route(plugin, "page-stats")(other.ctx)).cached, false);
+
+  now += 6 * 60_000;
+  assert.equal((await route(plugin, "page-stats")(makeCtx({ url: "/posts/hello", days: 7 }, { settings: configured }).ctx)).cached, false);
+
+  const off = createPlugin({ cacheMinutes: 0 }, deps);
+  await route(off, "page-stats")(makeCtx({ url: "/" }, { settings: configured }).ctx);
+  const again = makeCtx({ url: "/" }, { settings: configured });
+  assert.equal((await route(off, "page-stats")(again.ctx)).cached, false);
+  assert.ok(again.calls.some((c) => c.body));
+
+  const failing = createPlugin({}, deps);
+  assert.equal((await route(failing, "page-stats")(makeCtx({ url: "/" }, { settings: configured, apiStatus: 500 }).ctx)).ok, false);
+  const retry = await route(failing, "page-stats")(makeCtx({ url: "/" }, { settings: configured }).ctx);
+  assert.equal(retry.ok, true);
+  assert.equal(retry.cached, false);
+});
+
+test("No comparison when the previous period reaches past 16 months of data", async () => {
+  assert.equal(historyStart(NOW), "2025-08-19");
+  assert.equal(hasPreviousData(240, NOW), true);
+  assert.equal(hasPreviousData(245, NOW), false);
+
+  const plugin = createPlugin({}, deps);
+  const long = makeCtx({ days: 300 }, { settings: configured });
+  const stats = await route(plugin, "site-stats")(long.ctx);
+  assert.equal(stats.ok, true, JSON.stringify(stats));
+  assert.equal(long.calls.filter((c) => c.body).length, 6, "the previous period is not asked for");
+  assert.equal(stats.previousPeriod, null);
+  assert.ok(stats.metrics.every((m) => m.previous === null && m.change === null));
 });

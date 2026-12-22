@@ -17,12 +17,42 @@
  * so the site's writers can see the numbers, in the admin or through MCP, without
  * access to the GA4 property. Subscribers can't.
  *
+ * Every answer also carries the fields shared by the analytics plugins of this
+ * repository: the period (complete days ending yesterday, property time zone), the
+ * previous period of the same length, the path and URL, metrics with their previous
+ * value and change, and links. Answers are kept in this isolate's memory for a few
+ * minutes (cacheMinutes) to spare the API quota; that cache is never written anywhere.
+ *
  * Configuration: the GA4 property ID and an optional hostname, from the plugin's
  * settings page or the descriptor options; a Google Cloud service account key (JSON)
  * that has Viewer on the property, from the settings page (a secret field, which needs
  * EMDASH_ENCRYPTION_KEY) or a Workers secret (GOOGLE_ANALYTICS_SERVICE_ACCOUNT_KEY by
  * default).
  */
+import {
+	type CommonFields,
+	type Failure,
+	type Link,
+	type Metric,
+	type Period,
+	ShortCache,
+	commonOutputShape,
+	dateList as periodDates,
+	fail,
+	hashKey,
+	isFailure,
+	isRecord,
+	localDate,
+	metric,
+	metricsBlock,
+	parseCacheMinutes,
+	parseTarget,
+	pathVariants,
+	periodText,
+	periods,
+	targetUrl,
+	text,
+} from "@mosugi/emdash-analytics-shared";
 import { z } from "astro/zod";
 import { definePlugin } from "emdash";
 import type { PluginDescriptor, RouteContext } from "emdash";
@@ -37,11 +67,11 @@ const DATA_API = "https://analyticsdata.googleapis.com/v1beta";
 const TOKEN_URL = "https://oauth2.googleapis.com/token";
 const SCOPE = "https://www.googleapis.com/auth/analytics.readonly";
 const DEFAULT_KEY_ENV = "GOOGLE_ANALYTICS_SERVICE_ACCOUNT_KEY";
-const DAY_MS = 86_400_000;
 const MAX_DAYS = 365;
 const DEFAULT_DAYS = 28;
 const DEFAULT_TOP = 5;
 const PERIODS = [7, 28, 90];
+const DEFAULT_CACHE_MINUTES = 10;
 const WIDGET_ID = "overview";
 const WIDGET_DAYS = 7;
 
@@ -52,6 +82,8 @@ export interface GoogleAnalyticsOptions {
 	hostname?: string;
 	/** Workers secret (env var) holding the service account key JSON, used when the settings page has none. Default GOOGLE_ANALYTICS_SERVICE_ACCOUNT_KEY. */
 	serviceAccountKeyEnv?: string;
+	/** Minutes an answer is kept in memory (0-60, 0 keeps nothing). The settings page value wins when set. Default 10. */
+	cacheMinutes?: number;
 	/** Collections that get the entry editor panel. Default: all. */
 	collections?: string[];
 }
@@ -69,15 +101,12 @@ export function googleAnalyticsPlugin(options: GoogleAnalyticsOptions = {}): Plu
 // ---------------------------------------------------------------------------
 // Shapes
 
-interface Failure {
-	ok: false;
-	error: string;
-	message: string;
-}
+export { localDate, parseTarget, pathVariants };
+export type { Failure };
 
 type DailyRow = { date: string; views: number; activeUsers: number };
 
-export interface PageStats {
+export interface PageStats extends CommonFields {
 	ok: true;
 	/** Host counted, or null when every host of the property was counted. */
 	host: string | null;
@@ -103,7 +132,7 @@ export interface PageStats {
 	note: string;
 }
 
-export interface SiteStats {
+export interface SiteStats extends CommonFields {
 	ok: true;
 	host: string | null;
 	days: number;
@@ -139,6 +168,7 @@ interface Config {
 	propertyId: string;
 	hostname: string | null;
 	key: ServiceAccountKey;
+	cacheMinutes: number;
 }
 
 interface Deps {
@@ -148,53 +178,19 @@ interface Deps {
 	now?: () => number;
 }
 
+/** What one plugin instance shares between requests: the short-lived cache and the property time zones seen. */
+interface Runtime {
+	options: GoogleAnalyticsOptions;
+	deps: Deps;
+	cache: ShortCache;
+	timeZones: Map<string, string>;
+}
+
 const NOTE =
-	"Google Analytics 4 (Data API). Views are screen_page_view events; today is partial and recent days can still change for up to 48 hours. Days are in the property's time zone.";
-
-function fail(error: string, message: string): Failure {
-	return { ok: false, error, message };
-}
-
-function isFailure(value: unknown): value is Failure {
-	return isRecord(value) && value.ok === false;
-}
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-	return typeof value === "object" && value !== null && !Array.isArray(value);
-}
-
-function text(value: unknown): string | null {
-	return typeof value === "string" && value.trim() ? value.trim() : null;
-}
+	"Google Analytics 4 (Data API). Views are screen_page_view events. The period is complete days ending yesterday in the property's time zone; the last two days can still change for up to 48 hours.";
 
 // ---------------------------------------------------------------------------
 // Pure helpers (exported for tests)
-
-/** Split a URL or a site path into host and path. Query and fragment are dropped. */
-export function parseTarget(target: string, defaultHost: string | null = null): { host: string | null; path: string } | null {
-	const value = target.trim();
-	if (/^https?:\/\//i.test(value)) {
-		let url: URL;
-		try {
-			url = new URL(value);
-		} catch {
-			return null;
-		}
-		return { host: url.hostname.toLowerCase(), path: url.pathname || "/" };
-	}
-	if (value.startsWith("/")) {
-		const path = value.replace(/[?#].*$/, "") || "/";
-		return { host: defaultHost ? defaultHost.toLowerCase() : null, path };
-	}
-	return null;
-}
-
-/** The path with and without a trailing slash, as GA4 records either. */
-export function pathVariants(path: string): string[] {
-	if (path === "/") return ["/"];
-	const bare = path.replace(/\/+$/, "") || "/";
-	return [bare, `${bare}/`];
-}
 
 /** Property IDs are digits; accept "properties/123" and "p123" too. */
 export function normalizePropertyId(value: string | null): string | null {
@@ -209,10 +205,10 @@ export function parseServiceAccountKey(raw: string | null): ServiceAccountKey | 
 	try {
 		json = JSON.parse(raw);
 	} catch {
-		return fail("INVALID_KEY", "The service account key is not valid JSON. Paste the whole key file Google Cloud downloaded.");
+		return fail("NOT_CONFIGURED", "The service account key is not valid JSON. Paste the whole key file Google Cloud downloaded.");
 	}
 	if (!isRecord(json) || typeof json.client_email !== "string" || typeof json.private_key !== "string") {
-		return fail("INVALID_KEY", "The service account key needs client_email and private_key (a JSON key of type service_account).");
+		return fail("NOT_CONFIGURED", "The service account key needs client_email and private_key (a JSON key of type service_account).");
 	}
 	return { client_email: json.client_email, private_key: json.private_key, ...(typeof json.token_uri === "string" ? { token_uri: json.token_uri } : {}) };
 }
@@ -226,20 +222,17 @@ export function buildFilter(host: string | null, path: string | null): Record<st
 	return parts.length === 1 ? parts[0] : { andGroup: { expressions: parts } };
 }
 
-/** Calendar date (YYYY-MM-DD) of a moment in a time zone. */
-export function localDate(time: number, timeZone: string): string {
-	try {
-		return new Intl.DateTimeFormat("en-CA", { timeZone, year: "numeric", month: "2-digit", day: "2-digit" }).format(time);
-	} catch {
-		return new Date(time).toISOString().slice(0, 10);
-	}
+/** The `days` calendar dates ending yesterday in the time zone, oldest first. */
+export function dateList(days: number, timeZone: string, now: number): string[] {
+	return periodDates(periods(days, now, timeZone).period);
 }
 
-/** The `days` calendar dates ending today in the time zone, oldest first. */
-export function dateList(days: number, timeZone: string, now: number): string[] {
-	const today = localDate(now, timeZone);
-	const end = Date.parse(`${today}T00:00:00Z`);
-	return Array.from({ length: days }, (_, i) => new Date(end - (days - 1 - i) * DAY_MS).toISOString().slice(0, 10));
+/** GA4 date ranges for the period (ending yesterday) and the previous one, relative to the property's time zone. */
+export function dateRanges(days: number): { period: { startDate: string; endDate: string }; previous: { startDate: string; endDate: string } } {
+	return {
+		period: { startDate: `${days}daysAgo`, endDate: "yesterday" },
+		previous: { startDate: `${days * 2}daysAgo`, endDate: `${days + 1}daysAgo` },
+	};
 }
 
 /**
@@ -305,31 +298,34 @@ function counted<K extends string>(report: Report, field: K, empty: string) {
 const VIEWS = { name: "screenPageViews" };
 const byViews = [{ metric: { metricName: "screenPageViews" }, desc: true }];
 
-/** The four reports of Page_Stats: total, daily, sources, countries. */
+const PAGE_TOTALS = [VIEWS, { name: "activeUsers" }, { name: "userEngagementDuration" }];
+const SITE_TOTALS = [VIEWS, { name: "activeUsers" }, { name: "sessions" }, { name: "engagementRate" }, { name: "userEngagementDuration" }];
+
+/** The five reports of Page_Stats (one batch): total, daily, sources, countries, and the previous period's total. */
 export function pageRequests(args: { host: string | null; path: string; days: number; top: number }): Record<string, unknown>[] {
-	const dateRanges = [{ startDate: `${args.days - 1}daysAgo`, endDate: "today" }];
+	const ranges = dateRanges(args.days);
 	const dimensionFilter = buildFilter(args.host, args.path);
-	const base = { dateRanges, ...(dimensionFilter ? { dimensionFilter } : {}) };
+	const filter = dimensionFilter ? { dimensionFilter } : {};
+	const base = { dateRanges: [ranges.period], ...filter };
 	const top = Math.max(args.top, 1);
 	return [
-		{ ...base, metrics: [VIEWS, { name: "activeUsers" }, { name: "userEngagementDuration" }] },
+		{ ...base, metrics: PAGE_TOTALS },
 		{ ...base, dimensions: [{ name: "date" }], metrics: [VIEWS, { name: "activeUsers" }], limit: args.days + 1 },
 		{ ...base, dimensions: [{ name: "sessionSourceMedium" }], metrics: [VIEWS], orderBys: byViews, limit: top },
 		{ ...base, dimensions: [{ name: "country" }], metrics: [VIEWS], orderBys: byViews, limit: top },
+		{ dateRanges: [ranges.previous], ...filter, metrics: PAGE_TOTALS },
 	];
 }
 
-/** The seven reports of Site_Stats: total, daily, pages, sources, countries, devices, browsers. */
+/** The eight reports of Site_Stats: total, daily, pages, sources, countries, devices, browsers, and the previous period's total. */
 export function siteRequests(args: { host: string | null; days: number; top: number }): Record<string, unknown>[] {
-	const dateRanges = [{ startDate: `${args.days - 1}daysAgo`, endDate: "today" }];
+	const ranges = dateRanges(args.days);
 	const dimensionFilter = buildFilter(args.host, null);
-	const base = { dateRanges, ...(dimensionFilter ? { dimensionFilter } : {}) };
+	const filter = dimensionFilter ? { dimensionFilter } : {};
+	const base = { dateRanges: [ranges.period], ...filter };
 	const ranked = (dimension: string) => ({ ...base, dimensions: [{ name: dimension }], metrics: [VIEWS], orderBys: byViews, limit: args.top });
 	return [
-		{
-			...base,
-			metrics: [VIEWS, { name: "activeUsers" }, { name: "sessions" }, { name: "engagementRate" }, { name: "userEngagementDuration" }],
-		},
+		{ ...base, metrics: SITE_TOTALS },
 		{ ...base, dimensions: [{ name: "date" }], metrics: [VIEWS, { name: "activeUsers" }], limit: args.days + 1 },
 		{
 			...base,
@@ -342,17 +338,47 @@ export function siteRequests(args: { host: string | null; days: number; top: num
 		ranked("country"),
 		ranked("deviceCategory"),
 		ranked("browser"),
+		{ dateRanges: [ranges.previous], ...filter, metrics: SITE_TOTALS },
 	];
 }
 
+interface ShapeArgs {
+	propertyId: string;
+	host: string | null;
+	days: number;
+	now: number;
+}
+
+function commonFields(args: ShapeArgs, timeZone: string, path: string | null, metrics: Metric[], reportLink: string): CommonFields {
+	const { period, previousPeriod } = periods(args.days, args.now, timeZone);
+	return {
+		period,
+		previousPeriod,
+		path,
+		url: path ? targetUrl({ host: args.host, path }) : null,
+		metrics,
+		links: [{ label: "GA4 で開く", url: reportLink }],
+		cached: false,
+		fetchedAt: new Date(args.now).toISOString(),
+	};
+}
+
 /** Turn the reports of pageRequests into PageStats. */
-export function shapePage(reports: unknown[], args: { propertyId: string; host: string | null; path: string; days: number; now: number }): PageStats {
-	const [total, daily, sources, countries] = reports.map(toReport) as [Report, Report, Report, Report];
+export function shapePage(reports: unknown[], args: ShapeArgs & { path: string }): PageStats {
+	const [total, daily, sources, countries, previous] = reports.map(toReport) as [Report, Report, Report, Report, Report | undefined];
 	const timeZone = total.timeZone ?? daily.timeZone ?? "UTC";
 	const dates = dateList(args.days, timeZone, args.now);
 	const m = total.rows[0]?.mets ?? [];
+	const p = previous?.rows[0]?.mets ?? [];
+	const link = reportUrl(args.propertyId, args.path);
+	const metrics = [
+		metric("views", "表示回数", "count", m[0] ?? 0, previous ? (p[0] ?? 0) : null),
+		metric("activeUsers", "アクティブユーザー", "count", m[1] ?? 0, previous ? (p[1] ?? 0) : null),
+		metric("engagementSecondsPerUser", "平均エンゲージメント時間", "seconds", perUser(m[2] ?? 0, m[1] ?? 0), previous ? perUser(p[2] ?? 0, p[1] ?? 0) : null),
+	];
 	return {
 		ok: true,
+		...commonFields(args, timeZone, args.path, metrics, link),
 		host: args.host,
 		path: args.path,
 		days: args.days,
@@ -365,7 +391,7 @@ export function shapePage(reports: unknown[], args: { propertyId: string; host: 
 		daily: dailyRows(daily, dates),
 		sources: counted(sources, "source", "(not set)"),
 		countries: counted(countries, "country", "(not set)"),
-		reportUrl: reportUrl(args.propertyId, args.path),
+		reportUrl: link,
 		thresholded: [total, daily, sources, countries].some((r) => r.thresholded),
 		note: NOTE,
 	};
@@ -375,15 +401,27 @@ export function shapePage(reports: unknown[], args: { propertyId: string; host: 
 export function shapeSite(
 	reports: unknown[],
 	realtime: number | null,
-	args: { propertyId: string; host: string | null; days: number; now: number },
+	args: ShapeArgs,
 ): SiteStats {
 	const shaped = reports.map(toReport);
-	const [total, daily, pages, sources, countries, devices, browsers] = shaped as [Report, Report, Report, Report, Report, Report, Report];
+	const [total, daily, pages, sources, countries, devices, browsers, previous] = shaped as [Report, Report, Report, Report, Report, Report, Report, Report | undefined];
 	const timeZone = total.timeZone ?? daily.timeZone ?? "UTC";
 	const dates = dateList(args.days, timeZone, args.now);
 	const m = total.rows[0]?.mets ?? [];
+	const p = previous?.rows[0]?.mets ?? [];
+	const prev = (value: number) => (previous ? value : null);
+	const rate = (value: number) => Math.round(value * 1000) / 1000;
+	const link = reportUrl(args.propertyId, null);
+	const metrics = [
+		metric("views", "表示回数", "count", m[0] ?? 0, prev(p[0] ?? 0)),
+		metric("activeUsers", "アクティブユーザー", "count", m[1] ?? 0, prev(p[1] ?? 0)),
+		metric("sessions", "セッション", "count", m[2] ?? 0, prev(p[2] ?? 0)),
+		metric("engagementRate", "エンゲージメント率", "ratio", rate(m[3] ?? 0), prev(rate(p[3] ?? 0))),
+		metric("engagementSecondsPerUser", "平均エンゲージメント時間", "seconds", perUser(m[4] ?? 0, m[1] ?? 0), prev(perUser(p[4] ?? 0, p[1] ?? 0))),
+	];
 	return {
 		ok: true,
+		...commonFields(args, timeZone, null, metrics, link),
 		host: args.host,
 		days: args.days,
 		from: dates[0]!,
@@ -407,7 +445,7 @@ export function shapeSite(
 		countries: counted(countries, "country", "(not set)"),
 		devices: counted(devices, "device", "(not set)"),
 		browsers: counted(browsers, "browser", "(not set)"),
-		reportUrl: reportUrl(args.propertyId, null),
+		reportUrl: link,
 		thresholded: shaped.some((r) => r.thresholded),
 		note: NOTE,
 	};
@@ -458,7 +496,7 @@ async function accessToken(ctx: RouteContext, key: ServiceAccountKey, deps: Deps
 	try {
 		assertion = await signAssertion(key, Math.floor(now / 1000));
 	} catch (error) {
-		return fail("INVALID_KEY", `Could not read the service account's private key: ${error instanceof Error ? error.message : String(error)}`);
+		return fail("NOT_CONFIGURED", `Could not read the service account's private key: ${error instanceof Error ? error.message : String(error)}`);
 	}
 	let response: Response;
 	try {
@@ -468,13 +506,13 @@ async function accessToken(ctx: RouteContext, key: ServiceAccountKey, deps: Deps
 			body: new URLSearchParams({ grant_type: "urn:ietf:params:oauth:grant-type:jwt-bearer", assertion }).toString(),
 		});
 	} catch (error) {
-		return fail("GOOGLE_UNREACHABLE", `Could not reach Google: ${error instanceof Error ? error.message : String(error)}`);
+		return fail("UNREACHABLE", `Could not reach Google: ${error instanceof Error ? error.message : String(error)}`);
 	}
 	const body: unknown = await response.json().catch(() => null);
 	const token = isRecord(body) && typeof body.access_token === "string" ? body.access_token : null;
 	if (!response.ok || !token) {
 		const reason = isRecord(body) ? text(body.error_description) ?? text(body.error) : null;
-		return fail("GOOGLE_AUTH_ERROR", `Google sign-in for the service account failed: ${reason ?? `HTTP ${response.status}`}. Check that the key is current and not deleted.`);
+		return fail("AUTH_ERROR", `Google sign-in for the service account failed: ${reason ?? `HTTP ${response.status}`}. Check that the key is current and not deleted.`);
 	}
 	const expiresIn = isRecord(body) && typeof body.expires_in === "number" ? body.expires_in : 3600;
 	tokenCache.set(key.client_email, { token, expires: now + Math.max(expiresIn - 120, 60) * 1000 });
@@ -493,6 +531,14 @@ async function setting(ctx: RouteContext, key: string): Promise<string | null> {
 	}
 }
 
+async function rawSetting(ctx: RouteContext, key: string): Promise<unknown> {
+	try {
+		return await ctx.settings?.get<unknown>(key);
+	} catch {
+		return undefined;
+	}
+}
+
 async function workersEnv(deps: Deps): Promise<Record<string, unknown>> {
 	if (deps.env) return deps.env;
 	try {
@@ -503,7 +549,8 @@ async function workersEnv(deps: Deps): Promise<Record<string, unknown>> {
 	}
 }
 
-async function loadConfig(ctx: RouteContext, options: GoogleAnalyticsOptions, deps: Deps): Promise<Config | Failure> {
+async function loadConfig(ctx: RouteContext, rt: Runtime): Promise<Config | Failure> {
+	const { options, deps } = rt;
 	const keyEnv = options.serviceAccountKeyEnv ?? DEFAULT_KEY_ENV;
 	const propertyId = normalizePropertyId((await setting(ctx, "propertyId")) ?? text(options.propertyId));
 	const hostname = ((await setting(ctx, "hostname")) ?? text(options.hostname))?.toLowerCase() ?? null;
@@ -513,7 +560,8 @@ async function loadConfig(ctx: RouteContext, options: GoogleAnalyticsOptions, de
 	if (!propertyId || !key) {
 		return fail("NOT_CONFIGURED", `Set the ${missing.join(" and ")} on the plugin's settings page (or the ${keyEnv} Workers secret for the key).`);
 	}
-	return { propertyId, hostname, key };
+	const cacheMinutes = parseCacheMinutes(await rawSetting(ctx, "cacheMinutes"), parseCacheMinutes(options.cacheMinutes, DEFAULT_CACHE_MINUTES));
+	return { propertyId, hostname, key, cacheMinutes };
 }
 
 function googleError(status: number, body: unknown, clientEmail: string): Failure {
@@ -527,7 +575,8 @@ function googleError(status: number, body: unknown, clientEmail: string): Failur
 	} else if (status === 429) {
 		hint = " The property's Data API quota is used up for now; try again later.";
 	}
-	return fail("GOOGLE_ERROR", `Google Analytics: ${message}.${hint}`);
+	const code = status === 401 || status === 403 ? "AUTH_ERROR" : status === 429 ? "RATE_LIMITED" : "UPSTREAM_ERROR";
+	return fail(code, `Google Analytics: ${message}.${hint}`);
 }
 
 /** POST to the Data API; the parsed body, or a Failure. */
@@ -543,7 +592,7 @@ async function dataApi(ctx: RouteContext, config: Config, deps: Deps, method: st
 			body: JSON.stringify(body),
 		});
 	} catch (error) {
-		return fail("GOOGLE_UNREACHABLE", `Could not reach Google: ${error instanceof Error ? error.message : String(error)}`);
+		return fail("UNREACHABLE", `Could not reach Google: ${error instanceof Error ? error.message : String(error)}`);
 	}
 	const json: unknown = await response.json().catch(() => null);
 	if (!response.ok) {
@@ -574,20 +623,39 @@ async function realtimeUsers(ctx: RouteContext, config: Config, deps: Deps): Pro
 	return report.rows[0]?.mets[0] ?? 0;
 }
 
-async function siteStats(ctx: RouteContext, options: GoogleAnalyticsOptions, deps: Deps, days: number, top: number): Promise<SiteStats | Failure> {
-	const config = await loadConfig(ctx, options, deps);
+function now(rt: Runtime): number {
+	return (rt.deps.now ?? Date.now)();
+}
+
+/**
+ * The answer from the short-lived cache, or a fresh one. The key holds the property's
+ * current date (in its time zone once known), so a new day never gets yesterday's answer.
+ */
+async function cached<T extends PageStats | SiteStats>(rt: Runtime, config: Config, parts: string[], load: (time: number) => Promise<T | Failure>): Promise<T | Failure> {
+	const day = localDate(now(rt), rt.timeZones.get(config.propertyId) ?? "UTC");
+	const key = hashKey([config.key.client_email, config.key.private_key, config.propertyId, day, ...parts]);
+	const result = await rt.cache.get(key, config.cacheMinutes, () => now(rt), () => load(now(rt)));
+	if (!result.value.ok) return result.value;
+	if (result.value.period) rt.timeZones.set(config.propertyId, result.value.period.timeZone);
+	return { ...result.value, cached: result.cached, fetchedAt: new Date(result.fetchedAt).toISOString() };
+}
+
+async function siteStats(ctx: RouteContext, rt: Runtime, days: number, top: number): Promise<SiteStats | Failure> {
+	const config = await loadConfig(ctx, rt);
 	if ("ok" in config) return config;
 	if (!ctx.http) return fail("NO_NETWORK", "The plugin has no network access (network:request).");
-	// Sign in once before the parallel requests, so they share one access token.
-	const auth = await accessToken(ctx, config.key, deps);
-	if ("ok" in auth) return auth;
-	const [reports, realtime] = await Promise.all([
-		runReports(ctx, config, deps, siteRequests({ host: config.hostname, days, top })),
-		// Realtime has no hostName dimension, so it counts the whole property.
-		realtimeUsers(ctx, config, deps),
-	]);
-	if ("ok" in reports) return reports as Failure;
-	return shapeSite(reports, realtime, { propertyId: config.propertyId, host: config.hostname, days, now: (deps.now ?? Date.now)() });
+	return cached<SiteStats>(rt, config, ["site", config.hostname ?? "", String(days), String(top)], async (time) => {
+		// Sign in once before the parallel requests, so they share one access token.
+		const auth = await accessToken(ctx, config.key, rt.deps);
+		if ("ok" in auth) return auth;
+		const [reports, realtime] = await Promise.all([
+			runReports(ctx, config, rt.deps, siteRequests({ host: config.hostname, days, top })),
+			// Realtime has no hostName dimension, so it counts the whole property.
+			realtimeUsers(ctx, config, rt.deps),
+		]);
+		if ("ok" in reports) return reports as Failure;
+		return shapeSite(reports, realtime, { propertyId: config.propertyId, host: config.hostname, days, now: time });
+	});
 }
 
 /** Resolve a URL, a path, or an entry to host and path. */
@@ -597,30 +665,31 @@ async function resolveTarget(
 	input: { url?: string; collection?: string; id?: string },
 ): Promise<{ host: string | null; path: string } | Failure> {
 	if (input.url) {
-		return parseTarget(input.url, config.hostname) ?? fail("INVALID_URL", "Give a full URL (https://…) or a path starting with /.");
+		return parseTarget(input.url, config.hostname) ?? fail("INVALID_INPUT", "Give a full URL (https://…) or a path starting with /.");
 	}
 	if (input.collection && input.id) {
 		const url = await ctx.content?.getPublicUrl?.(input.collection, input.id);
 		if (!url) return fail("NO_PUBLIC_URL", "This entry has no public URL (not published, or its collection has no public route).");
-		return parseTarget(url, config.hostname) ?? fail("INVALID_URL", `Unexpected public URL: ${url}`);
+		return parseTarget(url, config.hostname) ?? fail("INVALID_INPUT", `Unexpected public URL: ${url}`);
 	}
 	return fail("INVALID_INPUT", "Give url (a URL or a path), or collection and id.");
 }
 
 async function pageStats(
 	ctx: RouteContext,
-	options: GoogleAnalyticsOptions,
-	deps: Deps,
+	rt: Runtime,
 	input: { url?: string; collection?: string; id?: string; days: number; top: number },
 ): Promise<PageStats | Failure> {
-	const config = await loadConfig(ctx, options, deps);
+	const config = await loadConfig(ctx, rt);
 	if ("ok" in config) return config;
 	const target = await resolveTarget(ctx, config, input);
 	if ("ok" in target) return target;
-	const reports = await runReports(ctx, config, deps, pageRequests({ ...target, days: input.days, top: input.top }));
-	if ("ok" in reports) return reports as Failure;
-	const stats = shapePage(reports, { propertyId: config.propertyId, ...target, days: input.days, now: (deps.now ?? Date.now)() });
-	return input.top === 0 ? { ...stats, sources: [], countries: [] } : stats;
+	return cached<PageStats>(rt, config, ["page", target.host ?? "", target.path, String(input.days), String(input.top)], async (time) => {
+		const reports = await runReports(ctx, config, rt.deps, pageRequests({ ...target, days: input.days, top: input.top }));
+		if ("ok" in reports) return reports as Failure;
+		const stats = shapePage(reports, { propertyId: config.propertyId, ...target, days: input.days, now: time });
+		return input.top === 0 ? { ...stats, sources: [], countries: [] } : stats;
+	});
 }
 
 // ---------------------------------------------------------------------------
@@ -628,18 +697,18 @@ async function pageStats(
 
 type Blocks = Array<Record<string, unknown>>;
 
-const CONTEXT_NOTE = "Google Analytics 4 の値（当日分は途中経過で、直近の数字は48時間ほど変わることがあります。日付はプロパティのタイムゾーン）。";
+const CONTEXT_NOTE = "Google Analytics 4 の値（昨日までの完全な日。直近2日ほどの数字は48時間ほど変わることがあります。日付はプロパティのタイムゾーン）。増減は同じ長さの直前の期間との比較。";
 
 function failureBlocks(failure: Failure): Blocks {
-	const settings = failure.error === "NOT_CONFIGURED" || failure.error === "INVALID_KEY";
+	const settings = failure.error === "NOT_CONFIGURED";
 	return [
 		{ type: "banner", variant: "error", title: settings ? "設定が必要です" : "取得できませんでした", description: failure.message },
 		...(settings ? [{ type: "actions", elements: [{ type: "link", label: "設定を開く", target: { kind: "plugin-settings" } }] }] : []),
 	];
 }
 
-function reportLink(stats: { reportUrl: string }): Blocks {
-	return [{ type: "actions", elements: [{ type: "link", label: "GA4 で開く", target: { kind: "external", url: stats.reportUrl } }] }];
+function reportLink(stats: { links: Link[] }): Blocks {
+	return [{ type: "actions", elements: stats.links.map((l) => ({ type: "link", label: l.label, target: { kind: "external", url: l.url } })) }];
 }
 
 /** Seconds as "1分23秒". */
@@ -679,21 +748,13 @@ function countTable(id: string, heading: string, field: string, rows: Array<Reco
 
 export function statsBlocks(stats: PageStats | Failure, compact = false): Blocks {
 	if (!stats.ok) return failureBlocks(stats);
-	const period = `直近${stats.days}日`;
 	const blocks: Blocks = [
-		{
-			type: "stats",
-			items: [
-				{ label: "表示回数", value: stats.views, description: period },
-				{ label: "アクティブユーザー", value: stats.activeUsers, description: period },
-				{ label: "平均エンゲージメント時間", value: duration(stats.engagementSecondsPerUser), description: "ユーザーあたり" },
-			],
-		},
+		metricsBlock(stats.metrics),
 		dailyChart(stats.daily, compact ? 160 : 260),
 		countTable("sources", "参照元 / メディア", "source", stats.sources),
 	];
 	if (!compact) blocks.push(countTable("countries", "国", "country", stats.countries));
-	blocks.push(...thresholdNote(stats), { type: "context", text: `${stats.host ?? "（全ホスト）"}${stats.path}（${stats.from}〜${stats.to}）。${CONTEXT_NOTE}` }, ...reportLink(stats));
+	blocks.push(...thresholdNote(stats), { type: "context", text: `${stats.host ?? "（全ホスト）"}${stats.path}。${periodText(stats.period)}。${CONTEXT_NOTE}` }, ...reportLink(stats));
 	return blocks;
 }
 
@@ -704,7 +765,6 @@ function pageUrl(page: { host: string; path: string }): string {
 /** The site overview. Compact (the dashboard widget) shows totals, the chart and top pages. */
 export function siteBlocks(stats: SiteStats | Failure, compact = false): Blocks {
 	if (!stats.ok) return failureBlocks(stats);
-	const period = `直近${stats.days}日`;
 	const pageLabel = (p: { host: string; path: string }) => (stats.host ? p.path : `${p.host}${p.path}`);
 	const pages = {
 		type: "table",
@@ -733,30 +793,22 @@ export function siteBlocks(stats: SiteStats | Failure, compact = false): Blocks 
 		})),
 		empty_text: "データがありません",
 	};
-	const realtime = stats.realtimeActiveUsers === null ? [] : [{ label: "リアルタイム", value: stats.realtimeActiveUsers, description: "過去30分のユーザー" }];
+	const realtime = stats.realtimeActiveUsers === null ? [] : [{ label: "リアルタイム", value: stats.realtimeActiveUsers.toLocaleString("ja-JP"), description: "過去30分のユーザー" }];
+	/** The metrics as a stats block, with the realtime count after them. */
+	const totals = (names: string[]) => {
+		const block = metricsBlock(stats.metrics.filter((m) => names.includes(m.name)));
+		return { ...block, items: [...(block.items as unknown[]), ...realtime] };
+	};
 	if (compact) {
 		return [
-			{
-				type: "stats",
-				items: [{ label: "表示回数", value: stats.views, description: period }, { label: "アクティブユーザー", value: stats.activeUsers, description: period }, ...realtime],
-			},
+			totals(["views", "activeUsers"]),
 			dailyChart(stats.daily, 120),
 			pages,
 			{ type: "actions", elements: [{ type: "link", label: "Google Analytics を開く", target: { kind: "plugin-page", path: "/" } }] },
 		];
 	}
 	return [
-		{
-			type: "stats",
-			items: [
-				{ label: "表示回数", value: stats.views, description: period },
-				{ label: "アクティブユーザー", value: stats.activeUsers, description: period },
-				{ label: "セッション", value: stats.sessions, description: period },
-				{ label: "エンゲージメント率", value: `${Math.round(stats.engagementRate * 100)}%`, description: period },
-				{ label: "平均エンゲージメント時間", value: duration(stats.engagementSecondsPerUser), description: "ユーザーあたり" },
-				...realtime,
-			],
-		},
+		totals(stats.metrics.map((m) => m.name)),
 		dailyChart(stats.daily, 260),
 		{ type: "header", text: "人気ページ" },
 		pages,
@@ -769,13 +821,13 @@ export function siteBlocks(stats: SiteStats | Failure, compact = false): Blocks 
 			columns: [[countTable("devices", "端末", "device", stats.devices)], [countTable("browsers", "ブラウザ", "browser", stats.browsers)]],
 		},
 		...thresholdNote(stats),
-		{ type: "context", text: `${stats.host ?? "全ホスト"}（${stats.from}〜${stats.to}）。${CONTEXT_NOTE}` },
+		{ type: "context", text: `${stats.host ?? "全ホスト"}。${periodText(stats.period)}。${CONTEXT_NOTE}` },
 		...reportLink(stats),
 	];
 }
 
 function periodOptions() {
-	return PERIODS.map((d) => ({ label: `直近${d}日`, value: String(d) }));
+	return PERIODS.map((d) => ({ label: `昨日までの${d}日`, value: String(d) }));
 }
 
 function periodButtons(actionId: string, days: number): Record<string, unknown> {
@@ -802,15 +854,15 @@ function clampDays(value: unknown): number {
 	return Number.isFinite(days) ? Math.min(Math.max(Math.trunc(days), 1), MAX_DAYS) : DEFAULT_DAYS;
 }
 
-async function sitePage(ctx: RouteContext, options: GoogleAnalyticsOptions, deps: Deps, days: number): Promise<{ blocks: Blocks }> {
-	const stats = await siteStats(ctx, options, deps, days, 10);
+async function sitePage(ctx: RouteContext, rt: Runtime, days: number): Promise<{ blocks: Blocks }> {
+	const stats = await siteStats(ctx, rt, days, 10);
 	const header = { type: "header", text: "Google Analytics" };
-	if (!stats.ok && (stats.error === "NOT_CONFIGURED" || stats.error === "INVALID_KEY")) return { blocks: [header, ...failureBlocks(stats)] };
+	if (!stats.ok && stats.error === "NOT_CONFIGURED") return { blocks: [header, ...failureBlocks(stats)] };
 	return { blocks: [header, periodButtons("site_period", days), ...siteBlocks(stats), { type: "divider" }, pageForm("", days)] };
 }
 
-async function onePage(ctx: RouteContext, options: GoogleAnalyticsOptions, deps: Deps, target: string, days: number): Promise<{ blocks: Blocks }> {
-	const stats = await pageStats(ctx, options, deps, { url: target, days, top: 10 });
+async function onePage(ctx: RouteContext, rt: Runtime, target: string, days: number): Promise<{ blocks: Blocks }> {
+	const stats = await pageStats(ctx, rt, { url: target, days, top: 10 });
 	return {
 		blocks: [
 			{ type: "header", text: "Google Analytics" },
@@ -822,30 +874,30 @@ async function onePage(ctx: RouteContext, options: GoogleAnalyticsOptions, deps:
 	};
 }
 
-async function adminPage(ctx: RouteContext, options: GoogleAnalyticsOptions, deps: Deps): Promise<{ blocks: Blocks }> {
+async function adminPage(ctx: RouteContext, rt: Runtime): Promise<{ blocks: Blocks }> {
 	const input = isRecord(ctx.input) ? ctx.input : {};
 	if (input.type === "page_load" && input.page === `widget:${WIDGET_ID}`) {
-		return { blocks: siteBlocks(await siteStats(ctx, options, deps, WIDGET_DAYS, 5), true) };
+		return { blocks: siteBlocks(await siteStats(ctx, rt, WIDGET_DAYS, 5), true) };
 	}
 	if (input.type === "form_submit" && input.action_id === "show" && isRecord(input.values)) {
 		const target = typeof input.values.target === "string" ? input.values.target : "";
-		return onePage(ctx, options, deps, target, clampDays(input.values.days));
+		return onePage(ctx, rt, target, clampDays(input.values.days));
 	}
 	if (input.type === "block_action" && input.action_id === "page" && isRecord(input.value) && typeof input.value.target === "string") {
-		return onePage(ctx, options, deps, input.value.target, clampDays(input.value.days));
+		return onePage(ctx, rt, input.value.target, clampDays(input.value.days));
 	}
 	const days = input.type === "block_action" && input.action_id === "site_period" ? clampDays(input.value) : DEFAULT_DAYS;
-	return sitePage(ctx, options, deps, days);
+	return sitePage(ctx, rt, days);
 }
 
-async function editorPanel(ctx: RouteContext, options: GoogleAnalyticsOptions, deps: Deps): Promise<{ blocks: Blocks }> {
+async function editorPanel(ctx: RouteContext, rt: Runtime): Promise<{ blocks: Blocks }> {
 	const entry = ctx.ui && "entry" in ctx.ui ? ctx.ui.entry : undefined;
 	if (!entry) return { blocks: [{ type: "context", text: "記事を保存すると表示されます。" }] };
 	const input = ctx.input;
 	const days = isRecord(input) && input.type === "block_action" && input.action_id === "period" ? clampDays(input.value) : DEFAULT_DAYS;
 	const url = await ctx.content?.getPublicUrl?.(entry.collection, entry.id);
 	if (!url) return { blocks: [{ type: "context", text: "公開すると GA4 の数字を表示します。" }] };
-	const stats = await pageStats(ctx, options, deps, { url, days, top: DEFAULT_TOP });
+	const stats = await pageStats(ctx, rt, { url, days, top: DEFAULT_TOP });
 	return { blocks: [periodButtons("period", days), ...statsBlocks(stats, true)] };
 }
 
@@ -857,7 +909,7 @@ const pageStatsInput = z
 		url: z.string().min(1).optional().describe("Full URL (https://example.com/posts/hello) or site path (/posts/hello)."),
 		collection: z.string().min(1).optional().describe("With id: an entry; its public URL is used."),
 		id: z.string().min(1).optional(),
-		days: z.number().int().min(1).max(MAX_DAYS).default(DEFAULT_DAYS).describe(`Days ending today (property time zone), 1-${MAX_DAYS}.`),
+		days: z.number().int().min(1).max(MAX_DAYS).default(DEFAULT_DAYS).describe(`Complete days ending yesterday (property time zone), 1-${MAX_DAYS}. The previous period has the same length.`),
 		top: z.number().int().min(0).max(20).default(DEFAULT_TOP).describe("How many sources and countries to return (0 for none)."),
 	})
 	.refine((v) => v.url !== undefined || (v.collection !== undefined && v.id !== undefined), {
@@ -865,7 +917,7 @@ const pageStatsInput = z
 	});
 
 const siteStatsInput = z.object({
-	days: z.number().int().min(1).max(MAX_DAYS).default(DEFAULT_DAYS).describe(`Days ending today (property time zone), 1-${MAX_DAYS}.`),
+	days: z.number().int().min(1).max(MAX_DAYS).default(DEFAULT_DAYS).describe(`Complete days ending yesterday (property time zone), 1-${MAX_DAYS}. The previous period has the same length.`),
 	top: z.number().int().min(1).max(20).default(10).describe("How many rows to return for pages, sources, countries, devices and browsers."),
 });
 
@@ -873,9 +925,7 @@ const countRows = (field: string) => z.array(z.object({ [field]: z.string(), vie
 const dailyOutput = z.array(z.object({ date: z.string(), views: z.number(), activeUsers: z.number() }));
 
 const common = {
-	ok: z.boolean(),
-	error: z.string().optional(),
-	message: z.string().optional(),
+	...commonOutputShape,
 	host: z.string().nullable().optional(),
 	days: z.number().optional(),
 	from: z.string().optional(),
@@ -904,12 +954,13 @@ const siteStatsOutput = z.object({
 	browsers: countRows("browser").optional(),
 });
 
-const pageStatsOutput = z.object({ ...common, path: z.string().optional() });
+const pageStatsOutput = z.object(common);
 
 // ---------------------------------------------------------------------------
 // Plugin
 
 export function createPlugin(options: GoogleAnalyticsOptions = {}, deps: Deps = {}) {
+	const rt: Runtime = { options, deps, cache: new ShortCache(), timeZones: new Map() };
 	return definePlugin({
 		id: PLUGIN_ID,
 		version: PLUGIN_VERSION,
@@ -924,6 +975,14 @@ export function createPlugin(options: GoogleAnalyticsOptions = {}, deps: Deps = 
 					label: "サービスアカウントの鍵（JSON）",
 					description: "Google Cloud でダウンロードした鍵ファイルの中身。プロパティに閲覧者として追加したサービスアカウントのもの。EMDASH_ENCRYPTION_KEY が必要。Workers シークレットで渡す場合は空のまま",
 				},
+				cacheMinutes: {
+					type: "number",
+					label: "キャッシュする時間（分）",
+					description: "同じ問い合わせの答えを Worker のメモリに置いておく時間。0〜60。0 なら毎回 Google に問い合わせる。データベースなどには保存しない",
+					default: DEFAULT_CACHE_MINUTES,
+					min: 0,
+					max: 60,
+				},
 			},
 			pages: [{ path: "/", label: "Google Analytics", icon: "chart-line" }],
 			widgets: [{ id: WIDGET_ID, title: "Google Analytics（直近7日）", size: "half" }],
@@ -934,13 +993,13 @@ export function createPlugin(options: GoogleAnalyticsOptions = {}, deps: Deps = 
 				methods: ["POST"],
 				request: { body: "json" },
 				permission: "content:read_drafts",
-				handler: async (ctx) => adminPage(ctx, options, deps),
+				handler: async (ctx) => adminPage(ctx, rt),
 			},
 			"editor-panel": {
 				methods: ["POST"],
 				request: { body: "json" },
 				permission: "content:read_drafts",
-				handler: async (ctx) => editorPanel(ctx, options, deps),
+				handler: async (ctx) => editorPanel(ctx, rt),
 			},
 			"site-stats": {
 				methods: ["POST"],
@@ -949,7 +1008,7 @@ export function createPlugin(options: GoogleAnalyticsOptions = {}, deps: Deps = 
 				handler: async (ctx): Promise<SiteStats | Failure> => {
 					const parsed = siteStatsInput.safeParse(ctx.input ?? {});
 					if (!parsed.success) return fail("INVALID_INPUT", parsed.error.issues[0]?.message ?? "Invalid input");
-					return siteStats(ctx, options, deps, parsed.data.days, parsed.data.top);
+					return siteStats(ctx, rt, parsed.data.days, parsed.data.top);
 				},
 			},
 			"page-stats": {
@@ -959,7 +1018,7 @@ export function createPlugin(options: GoogleAnalyticsOptions = {}, deps: Deps = 
 				handler: async (ctx): Promise<PageStats | Failure> => {
 					const parsed = pageStatsInput.safeParse(ctx.input);
 					if (!parsed.success) return fail("INVALID_INPUT", parsed.error.issues[0]?.message ?? "Invalid input");
-					return pageStats(ctx, options, deps, parsed.data);
+					return pageStats(ctx, rt, parsed.data);
 				},
 			},
 		},
@@ -967,7 +1026,7 @@ export function createPlugin(options: GoogleAnalyticsOptions = {}, deps: Deps = 
 			tools: {
 				Site_Stats: {
 					description:
-						"Google Analytics 4 for the whole site, read live (nothing is stored): views (screen_page_view events), active users, sessions, engagement rate (0-1) and engaged seconds per active user over the last `days` days ending today, a daily series, the top pages (host and path, with views, active users and engaged seconds per user), session source / medium, countries, device categories and browsers, and active users in the last 30 minutes (realtimeActiveUsers, whole property; null if the realtime report failed). Counts only the configured hostname when one is set, otherwise every host of the property. Use Page_Stats for one page. Days are in the property's time zone; today is partial and recent days can change for up to 48 hours. thresholded is true when GA4 withheld rows for privacy. reportUrl opens GA4's Pages and screens report (needs access to the property).",
+						"Google Analytics 4 for the whole site, read live (nothing is stored): views (screen_page_view events), active users, sessions, engagement rate (0-1) and engaged seconds per active user over the last `days` complete days ending yesterday (also in metrics, with the previous period of the same length and the change), a daily series, the top pages (host and path, with views, active users and engaged seconds per user), session source / medium, countries, device categories and browsers, and active users in the last 30 minutes (realtimeActiveUsers, whole property; null if the realtime report failed). Counts only the configured hostname when one is set, otherwise every host of the property. Use Page_Stats for one page. Days are in the property's time zone; the last two days can change for up to 48 hours. thresholded is true when GA4 withheld rows for privacy. reportUrl (also in links) opens GA4's Pages and screens report (needs access to the property). Answers can come from a short in-memory cache (cached, fetchedAt).",
 					route: "site-stats",
 					input: siteStatsInput,
 					output: siteStatsOutput,
@@ -975,7 +1034,7 @@ export function createPlugin(options: GoogleAnalyticsOptions = {}, deps: Deps = 
 				},
 				Page_Stats: {
 					description:
-						"Google Analytics 4 for one page of this site, read live (nothing is stored): views, active users, engaged seconds per active user, a daily series, top session source / medium and countries over the last `days` days ending today. Give url (a full URL or a path such as /posts/hello) or collection and id of an entry (its public URL is used; unpublished entries have none). The path is matched with and without a trailing slash; a path without a host counts on the configured hostname, or on every host of the property when none is set. Days are in the property's time zone; today is partial. reportUrl opens GA4's Pages and screens report searched for the page's last path segment (an undocumented link form; needs access to the property).",
+						"Google Analytics 4 for one page of this site, read live (nothing is stored): views, active users, engaged seconds per active user, a daily series, top session source / medium and countries over the last `days` complete days ending yesterday (also in metrics, with the previous period of the same length and the change). Give url (a full URL or a path such as /posts/hello) or collection and id of an entry (its public URL is used; unpublished entries have none). The path is matched with and without a trailing slash; a path without a host counts on the configured hostname, or on every host of the property when none is set. Days are in the property's time zone. reportUrl (also in links) opens GA4's Pages and screens report searched for the page's last path segment (an undocumented link form; needs access to the property). Answers can come from a short in-memory cache (cached, fetchedAt).",
 					route: "page-stats",
 					input: pageStatsInput,
 					output: pageStatsOutput,
