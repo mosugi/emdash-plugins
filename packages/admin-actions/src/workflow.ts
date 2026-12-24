@@ -3,7 +3,7 @@ import type { Repository } from "./github.ts";
 
 const WORKFLOW = "mosugi/emdash-plugins/.github/workflows/admin-actions.yml";
 /** 共通ワークフローを変えたら、そのコミットに直す。 */
-export const WORKFLOW_COMMIT = "2ea3fb26aeb158a2d66a1e766438f259d8dda2ef";
+export const WORKFLOW_COMMIT = "f5ce30999b6e9873e9fa54eb56426581a3b689a3";
 export const WORKFLOW_FILE = ".github/workflows/admin-actions.yml";
 
 export const callerWorkflow = (appSlug: string): string => `# EmDash の管理画面「依頼」から頼まれた変更をする。
