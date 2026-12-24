@@ -1,0 +1,50 @@
+---
+/**
+ * GitHub App の設定を GitHub に送る中継ページ。設定はこのサイトの URL だけから作り、
+ * 秘密の値は扱わない。App ができると、GitHub は `code` と `state` を付けて管理画面へ戻る。
+ */
+export const prerender = false;
+
+const state = Astro.url.searchParams.get("state") ?? "";
+const org = Astro.url.searchParams.get("org") ?? "";
+const valid = /^[0-9a-f-]{36}$/.test(state) && /^[A-Za-z0-9-]{0,39}$/.test(org);
+if (!valid) Astro.response.status = 400;
+
+const base = import.meta.env.BASE_URL.replace(/\/$/, "");
+const back = `${Astro.url.origin}${base}/_emdash/admin/plugins/admin-actions/`;
+const manifest = {
+	// App の名前は GitHub 全体で重ならない34文字まで。GitHub の画面で変えられる。
+	name: `${Astro.url.hostname.slice(0, 25)}-requests`,
+	url: Astro.url.origin,
+	hook_attributes: { url: back, active: false },
+	redirect_url: back,
+	setup_url: back,
+	public: false,
+	default_permissions: { issues: "write" },
+	default_events: [],
+};
+const action = `https://github.com/${org ? `organizations/${org}/` : ""}settings/apps/new?state=${state}`;
+---
+
+<!doctype html>
+<html lang="ja">
+	<head>
+		<meta charset="utf-8" />
+		<meta name="viewport" content="width=device-width" />
+		<meta name="robots" content="noindex" />
+		<title>GitHub とつなぐ</title>
+	</head>
+	<body style="max-width: 32em; margin: 4em auto; padding: 0 1em; font-family: sans-serif; line-height: 1.8;">
+		{
+			valid ? (
+				<form method="post" action={action}>
+					<p>GitHub の画面に進み、App の作成を確定してください。</p>
+					<input type="hidden" name="manifest" value={JSON.stringify(manifest)} />
+					<button type="submit">GitHub に進む</button>
+				</form>
+			) : (
+				<p>この URL は使えません。管理画面の「依頼」から始めてください。</p>
+			)
+		}
+	</body>
+</html>

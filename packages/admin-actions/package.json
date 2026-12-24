@@ -1,0 +1,77 @@
+{
+  "name": "@mosugi/emdash-plugin-admin-actions",
+  "version": "0.0.0",
+  "private": true,
+  "description": "EmDash plugin that lets administrators ask for changes to the site's code from the admin: Claude makes the change in GitHub Actions, and the administrator checks a preview and applies it.",
+  "type": "module",
+  "author": "mosugi",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/mosugi/emdash-plugins.git",
+    "directory": "packages/admin-actions"
+  },
+  "bugs": {
+    "url": "https://github.com/mosugi/emdash-plugins/issues"
+  },
+  "homepage": "https://github.com/mosugi/emdash-plugins/tree/main/packages/admin-actions#readme",
+  "keywords": [
+    "emdash",
+    "emdash-plugin",
+    "astro",
+    "claude",
+    "github-actions"
+  ],
+  "exports": {
+    ".": "./src/index.ts",
+    "./plugin": "./src/plugin.ts",
+    "./admin": "./src/admin.jsx",
+    "./connect.astro": "./src/connect.astro"
+  },
+  "files": [
+    "dist",
+    "src/connect.astro"
+  ],
+  "scripts": {
+    "build": "tsdown",
+    "prepack": "tsdown",
+    "typecheck": "tsc -p tsconfig.json",
+    "test": "node --test test/*.test.mjs"
+  },
+  "publishConfig": {
+    "access": "public",
+    "provenance": true,
+    "exports": {
+      ".": {
+        "types": "./dist/index.d.ts",
+        "default": "./dist/index.js"
+      },
+      "./plugin": {
+        "types": "./dist/plugin.d.ts",
+        "default": "./dist/plugin.js"
+      },
+      "./admin": "./dist/admin.js",
+      "./connect.astro": "./src/connect.astro"
+    }
+  },
+  "dependencies": {
+    "marked": "^17.0.6"
+  },
+  "peerDependencies": {
+    "astro": ">=6.0.0",
+    "emdash": "^1.7.0",
+    "react": ">=19"
+  },
+  "devDependencies": {
+    "astro": "^7.3.2",
+    "emdash": "^1.8.0",
+    "react": "^19.2.4",
+    "react-dom": "^19.2.4",
+    "tsdown": "^0.23.7",
+    "typescript": "^5.9.3",
+    "yaml": "^2.8.0"
+  },
+  "engines": {
+    "node": ">=22.16"
+  }
+}
