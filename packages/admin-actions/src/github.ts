@@ -23,6 +23,8 @@ export interface Conversation {
 	title: string;
 	status: Status;
 	updatedAt: string;
+	/** 最後の返事が、導入の設定不足を知らせている。 */
+	setup: boolean;
 }
 
 export interface Message {
@@ -241,6 +243,7 @@ export class GitHub {
 					title: issue.title,
 					status: issue.state === "closed" ? "done" : replied ? "replied" : "working",
 					updatedAt: issue.updated_at,
+					setup: replied && readReply(last?.body ?? "").setup === true,
 				};
 			});
 	}
@@ -258,7 +261,8 @@ export class GitHub {
 				id: item.id,
 				from: author === login ? "request" : author === REPLY_AUTHOR ? "reply" : "other",
 				author,
-				...(author === REPLY_AUTHOR ? readReply(body) : { text: body, choices: [] }),
+				text: author === REPLY_AUTHOR ? readReply(body).text : body,
+				choices: author === REPLY_AUTHOR ? readReply(body).choices : [],
 				createdAt: item.created_at,
 			};
 		});

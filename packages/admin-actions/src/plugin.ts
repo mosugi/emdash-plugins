@@ -83,8 +83,8 @@ async function handle(github: GitHub, input: Input, user: UserInfo | undefined) 
 	switch (input.action) {
 		case "list": {
 			const conversations = await github.list();
-			if (conversations.some((c) => c.status !== "working")) return { conversations };
-			// まだ返事が届いたことがなければ、残りの設定も案内する。App の権限では、設定が済んだかは分からない。
+			if (conversations.some((c) => c.status !== "working" && !c.setup)) return { conversations };
+			// 依頼がうまくいったことがなければ、残りの設定も案内する。App の権限では、設定が済んだかは分からない。
 			const { repository, slug } = await github.session();
 			const workflow = callerWorkflow(slug);
 			const page = `https://github.com/${repository.name}`;

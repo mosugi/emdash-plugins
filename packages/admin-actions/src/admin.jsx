@@ -163,7 +163,7 @@ function Setup({ step, app, reload }) {
 	);
 }
 
-/** 返事が1度も届いていない間に出す、残りの設定。 */
+/** 依頼がうまくいくまで出す、残りの設定。 */
 function Guide({ guide }) {
 	const [copied, setCopied] = useState(false);
 	return (
@@ -180,7 +180,7 @@ function Guide({ guide }) {
 					</details>
 				</li>
 				<li>
-					<Out href={guide.secretUrl}>Claude のトークンを登録</Out>します。名前は CLAUDE_CODE_OAUTH_TOKEN、値は手元で `claude setup-token` を実行して作ったトークンです。API キーを使うときは、名前を ANTHROPIC_API_KEY にします。
+					<Out href={guide.secretUrl}>Claude のトークンを登録</Out>します。名前は CLAUDE_CODE_OAUTH_TOKEN、値は手元で <code>claude setup-token</code> を実行して作ったトークンです。API キーを使うときは、名前を ANTHROPIC_API_KEY にします。
 				</li>
 				<li>
 					<Out href={guide.actionsUrl}>Actions の設定</Out>の下のほうで「Allow GitHub Actions to create and approve pull requests」を有効にし、保存します。

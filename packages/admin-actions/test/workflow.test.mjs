@@ -156,7 +156,7 @@ test("PR のコメントから、そのコミットのプレビューの URL だ
 
 test("プレビューを確かめられたときだけ「反映する」を出す", () => {
 	const post = (env, files = {}) => {
-		const result = run(script("reply", "返事を投稿する"), { env: { PR: "success", CHANGED: "", NUMBER: "", SHA: "", CLOSE: "", PREVIEW: "", PREVIEW_URL: "", ...env }, files: { "reply.md": "直しました", "extra.json": "{}", ...files } });
+		const result = run(script("reply", "返事を投稿する"), { env: { PR: "success", CHANGED: "", NUMBER: "", SHA: "", CLOSE: "", PREVIEW: "", PREVIEW_URL: "", HAS_KEY: "true", ...env }, files: { "reply.md": "直しました", "extra.json": "{}", ...files } });
 		assert.equal(result.status, 0, result.stderr);
 		return result.posted;
 	};
@@ -175,6 +175,7 @@ test("プレビューを確かめられたときだけ「反映する」を出�
 	assert.match(post({ CHANGED: "true" }), /Allow GitHub Actions to create/);
 	assert.match(post({ PR: "failure" }), /保存できませんでした/);
 	assert.match(post({}, { "reply.md": "" }), /処理できませんでした/);
+	assert.match(post({ HAS_KEY: "false" }, { "reply.md": "" }), /トークンが、まだ登録されていません[^]*"setup":true/);
 	assert.doesNotMatch(post({}, { "reply.md": offer(merge) }), /<!-- admin-actions/);
 	assert.match(post({}, { "extra.json": '{"choices":["青 -->","赤"]}' }), /<!-- admin-actions \{"choices":\[\{"label":"青 --"\},\{"label":"赤"\}\]\} -->$/);
 });

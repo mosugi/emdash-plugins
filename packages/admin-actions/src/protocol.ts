@@ -38,10 +38,12 @@ export function readRequest(body: string): { name: string; text: string } {
 	return { name: typeof name === "string" && name ? name : "依頼", text: match ? body.slice(match[0].length) : body };
 }
 
-export function readReply(body: string): { text: string; choices: Choice[] } {
+/** setup は、導入の設定が足りずに断った返事。 */
+export function readReply(body: string): { text: string; choices: Choice[]; setup?: true } {
 	const match = /\s*<!-- admin-actions (\{[^\n]*\}) -->\s*$/.exec(body);
 	if (!match) return { text: body, choices: [] };
-	const choices = decode(match[1]!)?.choices;
+	const mark = decode(match[1]!);
+	const choices = mark?.choices;
 	return {
 		text: body.slice(0, match.index),
 		choices: (Array.isArray(choices) ? choices : []).flatMap((choice: { label?: unknown; action?: unknown } | null): Choice[] => {
@@ -49,5 +51,6 @@ export function readReply(body: string): { text: string; choices: Choice[] } {
 			const { label, action } = choice;
 			return [action === "merge" || action === "discard" ? { label, action } : { label }];
 		}),
+		...(mark?.setup === true && { setup: true }),
 	};
 }

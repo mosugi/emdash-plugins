@@ -144,6 +144,7 @@ test("返事が届くまで残りの設定を案内し、共通ワークフロ�
 	const { request } = parse(guide.workflow).jobs;
 	assert.equal(request.with.app, "example-app");
 	assert.match(request.uses, /^mosugi\/emdash-plugins\/\.github\/workflows\/admin-actions\.yml@[0-9a-f]{40}$/);
+	assert.ok((await setup({ 1: { comments: [[BOT, `設定がありません${mark({ setup: true })}`]] } }).run(list)).guide);
 	assert.equal((await setup({ 1: { comments: [[BOT, "できました"]] } }).run(list)).guide, undefined);
 });
 

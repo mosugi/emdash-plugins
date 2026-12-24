@@ -355,6 +355,7 @@ jobs:
           CLOSE: ${{ steps.action.outputs.close }}
           PREVIEW: ${{ steps.preview.outputs.state }}
           PREVIEW_URL: ${{ steps.preview.outputs.url }}
+          HAS_KEY: ${{ secrets.claude_code_oauth_token != '' || secrets.anthropic_api_key != '' }}
         run: |
           set -euo pipefail
           # 印は、このステップが付けたものだけを有効にする。
@@ -363,12 +364,16 @@ jobs:
           choices=$(jq -c '[.choices[]? | strings | gsub("[\\r\\n<>]"; "") | .[:60] | select(. != "") | {label: .}] | .[:4]' \
             "$RUNNER_TEMP/result/extra.json" 2> /dev/null || echo '[]')
           mark='{}'
-          if [ -z "$reply" ]; then
+          if [ -z "$reply" ] && [ "$HAS_KEY" = false ]; then
+            reply="Claude のトークンが、まだ登録されていません。リポジトリのシークレットに CLAUDE_CODE_OAUTH_TOKEN を登録してから、もう一度送ってください。"
+            mark='{"setup":true}'
+          elif [ -z "$reply" ]; then
             reply="処理できませんでした。もう一度送ってください。続くときは、GitHub の Actions の画面で実行の記録を確かめてください。"
           elif [ "$PR" = failure ]; then
             reply+=$'\n\n'"変更を保存できませんでした。もう一度送ってください。"
           elif [ -n "$CHANGED" ] && [ -z "$SHA" ]; then
             reply+=$'\n\n'"変更は用意できましたが、反映の準備ができませんでした。GitHub の Settings → Actions → General で「Allow GitHub Actions to create and approve pull requests」を有効にしてから、もう一度頼んでください。"
+            mark='{"setup":true}'
           elif [ -n "$CHANGED" ] || { [ -n "$SHA" ] && [ "$choices" = "[]" ]; }; then
             page=$(extra '.page // empty')
             [[ "$page" =~ ^/[A-Za-z0-9/_-]*$ ]] || page=/
