@@ -7,15 +7,18 @@ Numbers are read from Clarity's
 [Data Export API](https://learn.microsoft.com/en-us/clarity/setup-and-installation/clarity-data-export-api)
 when you ask for them. Nothing is written to the site's database.
 
-- **Admin page** "Clarity": sessions (bots excluded), users, pages per session,
-  average scroll depth, engagement time, and the share of sessions with rage
-  clicks, dead clicks, quick backs, excessive scrolling, script errors and error
-  clicks, for the last 1, 2 or 3 days. Below that, the pages with their sessions,
-  scroll depth and rage and dead click shares; each has a button that opens the
-  page's own numbers, and a form takes any URL or path. If Clarity also returns
-  breakdowns such as devices or browsers, they are shown as tables.
-- **Dashboard widget** "Clarity（直近3日）": sessions, users, scroll depth and
-  the top 5 pages.
+- **Admin page** "Clarity": the
+  [recordings worth watching](#recordings-worth-watching) of the last 1, 2 or 3
+  days, with a button that opens the top one, and the events that happened (rage
+  clicks, dead clicks, quick backs, excessive scrolling, script errors, error
+  clicks) with their share of sessions. Folded below: sessions (bots excluded),
+  users, pages per session, average scroll depth and engagement time. Then the
+  pages; each has a button that opens the page's own recordings and numbers, and
+  a form takes any URL or path.
+  If Clarity also returns breakdowns such as devices or browsers, they are shown
+  as tables.
+- **Dashboard widget** "Clarity（直近3日）": three recordings, the main
+  numbers (folded) and the top 5 pages.
 - **Entry editor panel** "Clarity": links that open Clarity's dashboard,
   recordings and heatmaps for the entry being edited, right away and without a
   request, and its numbers once fetched. It shows once the entry is published.
@@ -23,7 +26,7 @@ when you ask for them. Nothing is written to the site's database.
   `clarity__Page_Stats` (one URL, path or entry) and `clarity__Page_Links`
   (links to Clarity's screens for one page, without a request), as JSON.
 
-Heatmaps and session recordings stay in Clarity; the API doesn't export them.
+Heatmaps and session recordings stay in Clarity; the plugin only links to them.
 When a project ID is set, every view ends with a "Clarity で開く" link (it
 needs a Clarity login). For the site it opens the project's dashboard; for one
 page it opens the dashboard filtered to sessions that visited that page, with
@@ -54,7 +57,31 @@ The plugin is built around those limits:
 - **Links cost nothing.** `Page_Links` and the editor panel's links don't ask
   Clarity.
 
-So the most a period costs is 2 requests per hour, and usually less.
+So the most a period's numbers cost is 2 requests per hour, and usually less.
+[Recordings](#recordings-worth-watching) use another endpoint.
+
+## Recordings worth watching
+
+When a button fetches the numbers, the plugin also picks up to five recordings
+(three in the widget) and links to each:
+
+1. Sessions with an event the numbers say happened, those with several first.
+   Up to three kinds are looked up, in this order: rage clicks, error clicks,
+   script errors, dead clicks, quick backs, excessive scrolling.
+2. Then the longest sessions.
+
+The Data Export API has no recordings. They come from
+`https://clarity.microsoft.com/mcp/recordings/sample`, the endpoint of
+Microsoft's [Clarity MCP server](https://github.com/microsoft/clarity-mcp-server),
+with the same token. One press sends 1 to 4 requests there, after the numbers;
+the result is kept in memory like the numbers. Things to know:
+
+- Microsoft documents neither the answer's fields nor a request limit for this
+  endpoint, so whether it counts toward the 10 daily requests is unknown. Start
+  time, length and device are shown only when the answer has them in a clear form.
+- Microsoft is deprecating Data Export tokens for its MCP server in favor of
+  signing in, so this may stop working. The numbers are then unaffected, and a
+  link to Clarity's own list of recordings is shown instead.
 
 ## Why not just the Clarity dashboard or Clarity's own MCP server
 
@@ -257,7 +284,8 @@ time.
 
 ## Notes
 
-- The plugin needs `network:request` (only to `www.clarity.ms`) and
+- The plugin needs `network:request` (only to `www.clarity.ms` and
+  `clarity.microsoft.com`) and
   `content:read` (to find an entry's public URL).
 - Clarity counts bot sessions inside its session total; the plugin subtracts
   them and returns them separately as `botSessions`.
