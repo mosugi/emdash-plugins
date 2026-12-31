@@ -1,0 +1,45 @@
+---
+/** faq: each heading is a question; the text below opens and closes (shadcn Accordion). */
+import Blocks from "../lib/Blocks.astro";
+import { type PTNode, splitByHeading } from "../lib/group";
+
+const { blocks, pt } = Astro.props as { blocks: PTNode[]; pt?: Record<string, unknown> };
+const { intro, groups } = splitByHeading(blocks);
+---
+
+<div class="faq">
+	{intro.length > 0 && <div class="part-intro"><Blocks value={intro} pt={pt} /></div>}
+	{
+		groups.map((g) => (
+			<details class="faq__item">
+				<summary class="faq__question">
+					<Blocks value={[g.heading]} pt={pt} />
+					<svg class="faq__chevron" viewBox="0 0 24 24" aria-hidden="true"><path d="m6 9 6 6 6-6" /></svg>
+				</summary>
+				<div class="faq__answer part-stack">
+					<Blocks value={g.body} pt={pt} />
+				</div>
+			</details>
+		))
+	}
+</div>
+
+<style>
+	.faq__item { border-block-end: 1px solid var(--part-border); }
+	.faq__question {
+		display: flex;
+		gap: var(--part-gap);
+		align-items: center;
+		justify-content: space-between;
+		padding-block: var(--part-gap);
+		cursor: pointer;
+		list-style: none;
+	}
+	.faq__question::-webkit-details-marker { display: none; }
+	.faq__question:hover > :global(:is(h2, h3, h4, h5, h6)) { text-decoration: underline; text-underline-offset: 0.2em; }
+	.faq__question > :global(:is(h2, h3, h4, h5, h6)) { margin: 0; font-size: var(--part-title-size); font-weight: var(--part-title-weight); line-height: var(--part-title-leading); letter-spacing: var(--part-title-tracking); font-feature-settings: "palt" 1, "kern" 1; color: var(--part-fg); }
+	.faq__chevron { flex: none; width: var(--spacing-4, 1rem); height: var(--spacing-4, 1rem); fill: none; stroke: var(--part-muted); stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; transition: transform 0.2s; }
+	.faq__item[open] .faq__chevron { transform: rotate(180deg); }
+	.faq__answer { padding-block-end: var(--part-gap); }
+	@media (prefers-reduced-motion: reduce) { .faq__chevron { transition: none; } }
+</style>

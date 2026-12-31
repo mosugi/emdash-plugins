@@ -1,0 +1,29 @@
+---
+/** cards: one card per heading (shadcn Card). 2 or 4 cards sit in 2 columns, others in 3. */
+import Blocks from "../lib/Blocks.astro";
+import { type PTNode, splitByHeading } from "../lib/group";
+
+const { blocks, pt } = Astro.props as { blocks: PTNode[]; pt?: Record<string, unknown> };
+const { intro, groups } = splitByHeading(blocks);
+const columns = groups.length === 1 ? 1 : groups.length === 2 || groups.length === 4 ? 2 : 3;
+---
+
+<div class="cards" style={`--cards-columns:${columns}`}>
+	{intro.length > 0 && <div class="part-intro"><Blocks value={intro} pt={pt} /></div>}
+	{
+		groups.length > 0 && (
+			<ul class="cards__list part-plain-list">
+				{groups.map((g) => (
+					<li class="part-card part-stack">
+						<Blocks value={[g.heading, ...g.body]} pt={pt} />
+					</li>
+				))}
+			</ul>
+		)
+	}
+</div>
+
+<style>
+	.cards__list { display: grid; grid-template-columns: repeat(var(--cards-columns), minmax(0, 1fr)); gap: var(--part-gap); }
+	@media (max-width: 640px) { .cards__list { grid-template-columns: minmax(0, 1fr); } }
+</style>

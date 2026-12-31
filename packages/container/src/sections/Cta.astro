@@ -1,0 +1,18 @@
+---
+/** cta: a centred card, usually a title, a short lead and a button. */
+import Blocks from "../lib/Blocks.astro";
+import type { PTNode } from "../lib/group";
+
+const { blocks, pt } = Astro.props as { blocks: PTNode[]; pt?: Record<string, unknown> };
+---
+
+<div class="cta part-card part-stack">
+	<Blocks value={blocks} pt={pt} />
+</div>
+
+<style>
+	.cta { padding: var(--spacing-8, 2rem) var(--part-pad); text-align: center; }
+	.cta > :global(:is(h2, h3, h4, h5, h6)) { font-size: var(--part-lead-size); }
+	.cta > :global(* + .emdash-buttons) { margin-block-start: var(--part-pad); }
+	.cta :global(.emdash-buttons) { justify-content: center; }
+</style>

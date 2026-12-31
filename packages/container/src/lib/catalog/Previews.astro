@@ -1,0 +1,46 @@
+---
+/**
+ * Development only (injected when running `astro dev`): renders every part
+ * from its template with the site's styles, for scripts/previews.cjs to
+ * screenshot into sections/previews/<id>.png. Not part of production builds.
+ */
+import { Font } from "astro:assets";
+import { contentClass, fonts } from "virtual:parts/catalog";
+import { SECTIONS } from "../../sections";
+import PortableText from "../PortableText.astro";
+
+export const prerender = false;
+---
+
+<!doctype html>
+<html lang="ja">
+	<head>
+		<meta charset="utf-8" />
+		<meta name="viewport" content="width=device-width, initial-scale=1" />
+		<meta name="robots" content="noindex, nofollow" />
+		<title>パーツのプレビュー（開発用）</title>
+		{fonts.map((v) => <Font cssVariable={v as never} />)}
+	</head>
+	<body class="catalog">
+		<main class="catalog__list">
+			{
+				SECTIONS.map((s) => (
+					<section class="catalog__item" id={s.id}>
+						<div class="catalog__preview">
+							<div class={contentClass}>
+								<PortableText value={s.template} />
+							</div>
+						</div>
+					</section>
+				))
+			}
+		</main>
+		<style>
+			.catalog { margin: 0; background: var(--color-bg, #fafaf9); color: var(--color-text, #222); font-family: var(--font-ja, system-ui, sans-serif); }
+			.catalog__list { display: grid; gap: 2rem; max-width: 56rem; margin: 0 auto; padding: 2rem 1rem; }
+			.catalog__item { border: 1px solid var(--color-border, #e5e5e5); border-radius: var(--radius-xl, 12px); background: var(--color-surface, #fff); overflow: hidden; }
+			.catalog__preview { padding: 2rem 1.5rem 2.5rem; }
+			.catalog__preview > div { max-width: 40em; margin: 0 auto; }
+		</style>
+	</body>
+</html>

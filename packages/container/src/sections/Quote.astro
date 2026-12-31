@@ -1,0 +1,34 @@
+---
+/**
+ * quote: a testimonial card. The last paragraph is who said it; everything
+ * before it is the quote.
+ */
+import Blocks from "../lib/Blocks.astro";
+import type { PTNode } from "../lib/group";
+
+const { blocks, pt } = Astro.props as { blocks: PTNode[]; pt?: Record<string, unknown> };
+const last = blocks.length > 1 ? blocks[blocks.length - 1] : undefined;
+const body = last ? blocks.slice(0, -1) : blocks;
+---
+
+<figure class="quote part-card">
+	<blockquote class="quote__body">
+		<Blocks value={body} pt={pt} />
+	</blockquote>
+	{
+		last && (
+			<figcaption class="quote__by">
+				<Blocks value={[last]} pt={pt} />
+			</figcaption>
+		)
+	}
+</figure>
+
+<style>
+	.quote { margin: 0; }
+	.quote__body { margin: 0; padding: 0 0 0 var(--part-pad); border: 0; border-inline-start: 2px solid var(--part-border); }
+	.quote__body > :global(*) { margin-block: 0; color: var(--part-fg); }
+	.quote__body > :global(* + *) { margin-block-start: var(--spacing-2, 0.5rem); }
+	.quote__by { margin-block-start: var(--part-gap); padding-inline-start: calc(var(--part-pad) + 2px); text-align: start; font-size: var(--part-text-size); font-weight: var(--part-title-weight); font-feature-settings: "palt" 1, "kern" 1; color: var(--part-muted); }
+	.quote__by > :global(*) { margin: 0; }
+</style>
