@@ -2,7 +2,7 @@
 import assert from "node:assert/strict";
 import { beforeEach, test } from "node:test";
 
-const { createPlugin, clearCache, metricKey, mergeRows, parseInsights, parseTarget, sameUrl, dashboardUrl } = await import(
+const { createPlugin, clearCache, metricKey, mergeRows, parseInsights, parseTarget, sameUrl, dashboardUrl, pageRegex, parseRecordings } = await import(
   new URL("../dist/index.js", import.meta.url).href
 );
 
@@ -43,8 +43,9 @@ const byUrl = [
   friction("RageClickCount", "https://example.com/posts/hello", 5, 2),
 ];
 
-function makeCtx(input, { settings = { apiToken: "tok" }, status = 200, publicUrl = "https://example.com/posts/hello", ui } = {}) {
+function makeCtx(input, { settings = { apiToken: "tok" }, status = 200, publicUrl = "https://example.com/posts/hello", ui, recordings = () => [] } = {}) {
   const calls = [];
+  const recordingCalls = [];
   const ctx = {
     input,
     ui,
@@ -52,6 +53,12 @@ function makeCtx(input, { settings = { apiToken: "tok" }, status = 200, publicUr
     settings: { get: async (key) => settings[key] ?? null },
     http: {
       fetch: async (url, init) => {
+        if (url === "https://clarity.microsoft.com/mcp/recordings/sample") {
+          const sent = JSON.parse(init.body);
+          recordingCalls.push({ sent, init });
+          const answer = recordings(sent);
+          return answer instanceof Response ? answer : Response.json(answer);
+        }
         calls.push({ url: new URL(url), init });
         const body = new URL(url).searchParams.get("dimension1") === "URL" ? byUrl : totals;
         return new Response(status === 200 ? JSON.stringify(body) : "", { status, headers: { "content-type": "application/json" } });
@@ -59,7 +66,7 @@ function makeCtx(input, { settings = { apiToken: "tok" }, status = 200, publicUr
     },
     content: { getPublicUrl: async () => publicUrl },
   };
-  return { ctx, calls };
+  return { ctx, calls, recordingCalls };
 }
 
 beforeEach(() => clearCache());
@@ -261,7 +268,7 @@ test("the widget and the editor panel wait for a press", async () => {
   const wp = makeCtx({ type: "block_action", action_id: "widget_fetch", value: 3 });
   const after = await plugin.routes.admin.handler(wp.ctx);
   assert.equal(wp.calls.length, 2);
-  assert.ok(after.blocks.some((b) => b.type === "stats"));
+  assert.ok(after.blocks.some((b) => b.type === "accordion" && b.label.startsWith("数字を見る")));
 
   clearCache();
   const ui = { entry: { collection: "posts", id: "1" } };
@@ -361,7 +368,7 @@ test("the MCP tools are declared", () => {
   assert.equal(plugin.admin.settingsSchema.cacheMinutes.max, 60);
   assert.equal(plugin.mcp.tools.Site_Stats.route, "site-stats");
   assert.equal(plugin.mcp.tools.Page_Stats.destructive, false);
-  assert.deepEqual(plugin.allowedHosts, ["www.clarity.ms"]);
+  assert.deepEqual(plugin.allowedHosts, ["www.clarity.ms", "clarity.microsoft.com"]);
 });
 
 test("answers carry the shared fields, without a previous period", async () => {
@@ -445,4 +452,70 @@ test("cacheMinutes from the settings page wins over the option", async () => {
   const stale = makeCtx({ url: "/posts/hello" }, { settings });
   await plugin.routes["page-stats"].handler(stale.ctx);
   assert.equal(stale.calls.length, 1);
+});
+
+const player = (id) => `https://clarity.microsoft.com/player/proj/${id}`;
+const sections = (blocks) => blocks.filter((b) => b.type === "section").map((b) => [b.text, (b.accessory ?? blocks[blocks.indexOf(b) + 1].elements[0]).target.url]);
+
+test("recordings: sessions with events first, then the longest, reused from memory", async () => {
+  const plugin = createPlugin({ projectId: "proj", hostname: "example.com" }, { env: {}, now: () => Date.parse("2026-12-20T03:00:00Z") });
+  const recordings = ({ filters }) => {
+    if (filters.rageClickPresent) return { sessions: [{ link: player("both") }] };
+    if (filters.deadClickPresent) return { sessions: [{ link: player("dead") }, { link: player("both") }] };
+    return { sessions: [{ link: player("long"), startTime: "2026-12-19T12:00:00Z", duration: "00:01:20", device: "Mobile" }, { link: player("dead") }] };
+  };
+  const press = makeCtx({ type: "block_action", action_id: "site_period", value: 3 }, { recordings });
+  const shown = await plugin.routes.admin.handler(press.ctx);
+  // Only the two events that happened, plus the longest sessions.
+  assert.equal(press.recordingCalls.length, 3);
+  const { sent, init } = press.recordingCalls[0];
+  assert.equal(init.method, "POST");
+  assert.equal(init.headers.authorization, "Bearer tok");
+  assert.equal(sent.start, "2026-12-17T03:00:00.000Z");
+  assert.equal(sent.end, "2026-12-20T03:00:00.000Z");
+  assert.deepEqual(sections(shown.blocks), [
+    ["レイジクリック、デッドクリック", player("both")],
+    ["デッドクリック、滞在が長い", player("dead")],
+    ["滞在が長い（12-19 21:00・1分20秒・Mobile）", player("long")],
+  ]);
+  const reopen = makeCtx({ type: "page_load", page: "/" }, { recordings });
+  const kept = await plugin.routes.admin.handler(reopen.ctx);
+  assert.equal(reopen.recordingCalls.length, 0);
+  assert.equal(sections(kept.blocks).length, 3);
+
+  // One page: filtered to its URLs.
+  const drill = makeCtx({ type: "block_action", action_id: "page", value: { target: "/posts/hello", days: 3 } }, { recordings });
+  await plugin.routes.admin.handler(drill.ctx);
+  assert.equal(drill.recordingCalls.length, 2);
+  assert.deepEqual(drill.recordingCalls[0].sent.filters.visitedUrls, [{ url: pageRegex({ host: "example.com", path: "/posts/hello" }), operator: "matchesRegex" }]);
+});
+
+test("recordings that can't be fetched or read leave the numbers and a link to the list", async () => {
+  for (const recordings of [() => new Response("", { status: 429 }), () => new Response("", { status: 401 }), () => ({ sessions: [{ id: "x" }] })]) {
+    clearCache();
+    const plugin = createPlugin({ projectId: "proj" }, { env: {} });
+    const shown = await plugin.routes.admin.handler(makeCtx({ type: "block_action", action_id: "site_period", value: 3 }, { recordings }).ctx);
+    assert.ok(shown.blocks.some((b) => b.type === "accordion" && b.label.startsWith("数字を見る")));
+    assert.equal(sections(shown.blocks).length, 0);
+    const json = JSON.stringify(shown.blocks);
+    assert.match(json, /録画を選べませんでした/);
+    assert.match(json, /proj\/impressions\?/);
+  }
+});
+
+test("parseRecordings and pageRegex", () => {
+  assert.deepEqual(parseRecordings([]), []);
+  assert.deepEqual(parseRecordings({ sessions: [] }), []);
+  assert.equal(parseRecordings({ message: "x" }), null);
+  // Only https links to Clarity, and no guess at a duration without a unit.
+  assert.equal(parseRecordings([{ link: "https://evil.example/player/a" }]), null);
+  assert.deepEqual(parseRecordings([{ link: player("a"), duration: 90 }]), [{ url: player("a"), startedAt: null, durationSeconds: null, device: null }]);
+  assert.equal(parseRecordings([{ link: player("a"), durationMs: 90000 }])[0].durationSeconds, 90);
+
+  const re = new RegExp(pageRegex({ host: "example.com", path: "/posts/a" }));
+  for (const url of ["https://example.com/posts/a", "https://example.com/posts/a/", "https://example.com/posts/a?x=1"]) assert.match(url, re);
+  for (const url of ["https://example.com/posts/ab", "https://example.com/posts/a/b", "https://exampleXcom/posts/a"]) assert.doesNotMatch(url, re);
+  const root = new RegExp(pageRegex({ host: null, path: "/" }));
+  assert.match("https://example.com/?x=1", root);
+  assert.doesNotMatch("https://example.com/posts/a", root);
 });
